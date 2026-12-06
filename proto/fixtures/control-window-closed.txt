@@ -1,0 +1,15 @@
+control-window-closed: 12 bytes
+
+0000  04 00 00 00 02 00 00 00 12 02 08 52
+
+Control(
+    Control {
+        msg: Some(
+            WindowClosed(
+                WindowClosed {
+                    id: 82,
+                },
+            ),
+        ),
+    },
+)

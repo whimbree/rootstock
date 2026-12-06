@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[workspace]
+members = ["lsm-proto"]
+resolver = "3"
+
+[workspace.package]
+license = "GPL-2.0-or-later"
+edition = "2024"

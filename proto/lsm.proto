@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Control messages between the LSM guest agent and host bridge, carried in CONTROL frames (spec.md).
+// Coordinates are guest points, origin top-left of the guest's main display (Quartz global coordinates).
+
+syntax = "proto3";
+
+package lsm.v0;
+
+message Control {
+  oneof msg {
+    WindowState window_state = 1;
+    WindowClosed window_closed = 2;
+  }
+}
+
+// What a window is (docs/decisions/0003-window-model.md, section 1).
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_TOPLEVEL = 1;
+  ROLE_DIALOG = 2;
+  ROLE_SHEET = 3;
+  ROLE_UTILITY = 4;
+  ROLE_MENU = 5;
+  ROLE_TOOLTIP = 6;
+}
+
+message Rect {
+  int32 x = 1;
+  int32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+// Agent → bridge: a window appeared or changed. Always carries the full state (not a delta).
+message WindowState {
+  uint32 id = 1;          // CGWindowID
+  Role role = 2;
+  uint32 parent = 3;      // CGWindowID of the parent; 0 = none
+  string title = 4;
+  Rect frame = 5;         // in guest points
+  int32 pid = 6;          // owning process
+  string bundle_id = 7;   // owning app, e.g. com.apple.TextEdit
+}
+
+// Agent → bridge: the window is gone; no PIXELS for it follow.
+message WindowClosed {
+  uint32 id = 1;
+}

@@ -1,0 +1,31 @@
+control-window-state: 59 bytes
+
+0000  33 00 00 00 02 00 00 00 0a 31 08 52 10 01 22 07
+0010  64 6f 63 2e 74 78 74 2a 0b 08 f2 01 10 6a 18 a1
+0020  05 20 b7 03 30 b4 06 3a 12 63 6f 6d 2e 61 70 70
+0030  6c 65 2e 54 65 78 74 45 64 69 74
+
+Control(
+    Control {
+        msg: Some(
+            WindowState(
+                WindowState {
+                    id: 82,
+                    role: Toplevel,
+                    parent: 0,
+                    title: "doc.txt",
+                    frame: Some(
+                        Rect {
+                            x: 242,
+                            y: 106,
+                            width: 673,
+                            height: 439,
+                        },
+                    ),
+                    pid: 820,
+                    bundle_id: "com.apple.TextEdit",
+                },
+            ),
+        ),
+    },
+)

@@ -1,0 +1,14 @@
+hello-agent: 32 bytes
+
+0000  18 00 00 00 01 00 00 00 4c 53 4d 30 00 00 01 00
+0010  01 00 00 00 0a 00 61 67 65 6e 74 2d 74 65 73 74
+
+Hello(
+    Hello {
+        major: 0,
+        minor: 1,
+        role: Agent,
+        secret: [],
+        build: "agent-test",
+    },
+)
