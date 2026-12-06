@@ -1,3 +1,6 @@
 [submodule "upstream/OSX-KVM"]
 	path = upstream/OSX-KVM
 	url = https://github.com/kholia/OSX-KVM.git
+[submodule "upstream/reims-vgpu"]
+	path = upstream/reims-vgpu
+	url = https://github.com/steelbrain/reims-vgpu.git
