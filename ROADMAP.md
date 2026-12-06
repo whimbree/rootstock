@@ -3,7 +3,8 @@
 Current macOS apps running as ordinary windows on a Linux desktop, on an x86 PC. This file is the plan: where we are
 going, in what order, what "done" means for each step, and what we already know. `AGENTS.md` has the working rules.
 
-> **Status:** S0 (repository setup) done 2026-12-06. Current step: M2 (macOS 26 VM under QEMU). *(Update this line whenever a milestone starts or finishes.)*
+> **Status:** S0 (repository setup) and M2 (macOS 26 VM under QEMU, with Metal via reims) done 2026-12-06. Current
+> step: M3 (virtio survey). *(Update this line whenever a milestone starts or finishes.)*
 
 > Name note: "LSM" collides with the kernel's Linux Security Modules. Fine as a working name; rename before publishing.
 
@@ -47,7 +48,7 @@ No time estimates: work in the order of §5 and §11, judge progress by the **Do
 
 | GPU | Role |
 |---|---|
-| **RX 5700 XT** | Bound to the Linux host desktop (never passed through: Navi 10 has a VFIO reset bug). Also renders reims-vgpu for the macOS 26 VM via RADV/Vulkan. |
+| **RX 5700 XT** | Bound to the Linux host desktop (never passed through: Navi 10 has a VFIO reset bug). Also renders reims-vgpu for the macOS 26 VM via RADV/Vulkan (needs host Linux ≥ 7.2; the host runs 7.3 with ZFS 2.4.5). |
 | **RTX 3090** | Passthrough card (`vfio-pci`, libvirt managed rebinding; NVIDIA resets cleanly). Used by the Stambha VM, and by Linux test VMs (Q7 N0). Later used directly from Linux by hosted Stambha. Takes turns with any host CUDA work. **Setting up its VFIO binding the first time is a host change: needs the human's OK.** |
 
 Suggested RAM budget: host ~16 GB, macOS 26 VM 16 GB / 8 vCPU, Stambha VM 24 GB / 8 vCPU (when running), the rest for
@@ -136,6 +137,13 @@ Each milestone lists **Done when**, what it **builds on** and what it **feeds**.
   Metal" in the notebook and open a decision; never fall back silently.
 - **Done when:** Tahoe desktop (with Metal via reims, or a recorded "without Metal" decision); SSH into it works; a
   snapshot taken with the recorded method.
+- **Result (2026-12-06, done):** macOS 26.7.3 boots unattended to an auto-logged-in desktop (`vm/qemu/tahoe.sh run
+  work`; SSH on host port 2222 ~30 s after start). SMBIOS `iMac19,1` (OSX-KVM's image) works. Metal 3 through reims on
+  the 5700 XT (RADV), 1920×1080; reims's kexts go into our OpenCore image (`vm/qemu/opencore.sh`), its QEMU is built by
+  `vm/reims/build.sh`. reims needs **host Linux ≥ 7.2** (older kernels map udmabuf pages wrong; reims refuses to
+  start). Disks are `ide-hd` on AHCI, so no iothread. Snapshot method: `base.raw` is the read-only clean install, work
+  happens on qcow2 overlays (`tahoe.sh overlay NAME`); roll back by deleting the overlay. Notes:
+  `docs/notebook/2026-12-06.md`.
 - **Feeds:** M3, M4, and everything tested inside the VM.
 
 #### M3. Virtio survey (decides which drivers we must write)
@@ -385,7 +393,7 @@ Record every decision as a short file in `docs/decisions/NNNN-title.md` (context
 ## 7. Goals checklist
 
 - [x] **G0** Repository on GitHub and D0. *(S0)*
-- [ ] **G1** macOS 26 VM: Tahoe desktop, SSH, recorded snapshot method, Metal via reims or a recorded no-Metal decision. *(M2)*
+- [x] **G1** macOS 26 VM: Tahoe desktop, SSH, recorded snapshot method, Metal via reims or a recorded no-Metal decision. *(M2)*
 - [ ] **G2** Virtio survey verdicts + `fio` baseline → D1. *(M3)*
 - [ ] **G3** D6 and D7 written. *(M4)*
 - [ ] **G4** One macOS window as a Linux window, with input and focus sync. *(M4)*
@@ -439,8 +447,8 @@ Record every decision as a short file in `docs/decisions/NNNN-title.md` (context
 ## 9. Open questions to verify (don't assume)
 
 Engine 1 / product:
-- Does reims's guest driver support Tahoe 26? (M2)
-- Which SMBIOS models does Tahoe accept; which works best in a VM? (M2)
+- ~~Does reims's guest driver support Tahoe 26? (M2)~~ Yes: macOS 26.4 and later, Metal 3 on 26.7.3 (2026-12-06).
+- Which SMBIOS models does Tahoe accept; which works best in a VM? (M2) `iMac19,1` works; others untested.
 - What do Tahoe's own virtio kexts match: modern/legacy blk and net, vsock, virtio-fs, input? (M3)
 - Does ScreenCaptureKit capture covered windows, and work well with reims / a plain framebuffer? (M4)
 - Does Tahoe still periodically re-prompt for screen capture permission? (M4)
@@ -472,6 +480,7 @@ lsm/
   host/bridge/            Linux side: windows, input, clipboard, launcher (Rust)
   kexts/virtio/           only the drivers D1 says we need
   vm/qemu/                engine 1 scripts (QEMU)
+  vm/reims/               build of reims-vgpu's library and QEMU (Nix shell)
   vm/vmm/                 Rust VMM (only if D5)
   bench/                  fio jobs, workloads, result files
   upstream/<name>/        upstream projects as Git submodules pinned to a commit
