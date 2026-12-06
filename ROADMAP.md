@@ -479,9 +479,11 @@ lsm/
   ROADMAP.md  AGENTS.md  CLAUDE.md  .gitignore
   docs/notebook/          dated lab notes
   docs/decisions/         one file per decision (D0–D7 and later)
-  proto/                  protocol spec + golden byte fixtures
-  guest/agent/            macOS agent (universal x86_64+arm64, stable self-signed cert)
-  host/bridge/            Linux side: windows, input, clipboard, launcher (Rust)
+  proto/                  protocol spec + golden byte fixtures (+ lsm.proto for control messages)
+  guest/agent/            macOS agent, SwiftPM (universal x86_64+arm64, stable self-signed cert)
+  guest/spike/            throwaway probes that answered design questions
+  host/lsm-proto/         Rust codec for proto/ (Cargo workspace in host/, build env host/shell.nix)
+  host/lsm-bridge/        Linux side: windows, input, clipboard, launcher (Rust)
   kexts/virtio/           only the drivers D1 says we need
   vm/qemu/                engine 1 scripts (QEMU)
   vm/reims/               build of reims-vgpu's library and QEMU (Nix shell)

@@ -36,7 +36,7 @@ Facts this rests on:
 |---|---|---|
 | `toplevel` | AX `AXStandardWindow`, layer 0 | `xdg_toplevel` |
 | `dialog` | AX `AXDialog`/`AXSystemDialog`, or layer 8 (modal panel) | `xdg_toplevel` + `set_parent` |
-| `sheet` | AX role `AXSheet`; parent = the window it hangs from | `xdg_toplevel` + `set_parent`, sized/positioned by us next to the parent's top edge (no Wayland "attached" role exists) |
+| `sheet` | AX role `AXSheet`; parent = the window it hangs from | **no Linux window**: the parent's capture already shows the sheet attached (seen 2026-12-06; capturing the sheet alone gives a shrunken copy of parent + sheet). The agent sends its state, no pixels |
 | `utility` | AX `AXFloatingWindow`, layer 3 (floating panels: Fonts, Colors, inspectors) | `xdg_toplevel` + `set_parent` to the app's main window |
 | `menu` | layer 101 (pop-up menu level): context menus, open dropdowns, combo-box lists | `xdg_popup` with a grab, anchored at the guest-relative offset from its parent |
 | `tooltip` | layer 200 (help level) | `xdg_popup` without a grab |
@@ -45,6 +45,28 @@ Facts this rests on:
 The parent of a `menu`/`tooltip` is the window under its top-left corner that belongs to the same app (CG list order is
 front-to-back). Wrong parents are the main failure mode the roadmap warns about; the agent logs every guess with the
 evidence used, so mistakes are visible.
+
+## Decorations
+
+Decided 2026-12-06 (the human, after seeing the first windows): **macOS windows keep their own decorations.** The
+bridge creates its toplevels client-side-decorated (`ClientOnly`: it never asks for a server title bar), so the
+macOS title bar, traffic-light buttons and rounded corners, which are part of the captured pixels, are the only
+frame. Consequences: moving and resizing come from input on the macOS frame: a press on the macOS title bar starts
+`xdg_toplevel.move`, a press on its edge `xdg_toplevel.resize`, and the traffic-light buttons act in the guest
+(close, minimize, zoom). Until input exists (M4 step 2) a window can't be moved from Linux.
+
+While a window is being captured, macOS 26 puts a 66×20 window over its title bar (layer 0; Accessibility: an
+`AXDialog` titled "Window" holding one button whose AX title is `WindowSharingSessionButton`): the screen-sharing
+indicator. The agent recognizes it by that title and doesn't stream it; the document window's own capture holds
+its real title-bar buttons.
+
+**But the indicator is drawn into the title bar of every captured window** (a grey pill with a screen-and-person
+icon where the traffic-light buttons are; seen on all three TextEdit windows, 2026-12-06). It is drawn by
+WindowServer, not by our stream: `includeChildWindows = false` doesn't remove it, and there is no API for a capturing
+app to suppress it (it is the system's privacy indicator). Plan: the agent sends each window's close, minimize and
+zoom button frames (Accessibility `AXCloseButton`, `AXMinimizeButton`, `AXFullScreenButton`); the bridge draws the
+three buttons over that spot (colored when the Linux window has focus, grey otherwise, as macOS does) and turns a click
+on one into `AXPress` on the real button. Lands with input (M4 step 2).
 
 ## 2. Where windows live in the guest
 
