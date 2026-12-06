@@ -15,6 +15,12 @@
 # Control while running: QMP socket $VM_DIR/qmp.sock (see qmp.sh), VNC on 127.0.0.1:5901, serial log
 # $VM_DIR/serial.log, SSH forwarded from host port 2222.
 #
+# Graphics (GRAPHICS=...):
+#   svga   QEMU's vmware-svga, no acceleration, the system qemu-system-x86_64.
+#   reims  reims-vgpu's reims-graphics-pci, Metal on a host GPU through Vulkan (default); runs the QEMU that
+#          vm/reims/build.sh builds. GPU=vendor:device (hex, as lspci -nn) picks the host GPU; default 1002:731f,
+#          the Radeon RX 5700 XT. The device is headless here (REIMS_VGPU_WINDOW=0): VNC and QMP screendump show it.
+#
 # The device set follows upstream/OSX-KVM/OpenCore-Boot.sh (its "Support for macOS Tahoe" commit), with these
 # deliberate differences:
 #   - no isa-applesmc: OpenCore's VirtualSMC.kext provides the SMC, so no OSK key is needed anywhere;
@@ -36,6 +42,10 @@ INSTALL_IMG=$VM_DIR/install/BaseSystem.img
 RAM=16G   # ROADMAP.md §2 RAM budget: macOS 26 VM 16 GB / 8 vCPU
 SMP=(-smp 8,sockets=1,cores=8,threads=1)
 
+GRAPHICS=${GRAPHICS:-reims}
+GPU=${GPU:-1002:731f}
+REIMS=$REPO/upstream/reims-vgpu
+
 die() {
 	echo "tahoe.sh: $*" >&2
 	exit 1
@@ -55,13 +65,46 @@ boot() {
 	[[ -e $VM_DIR/qmp.sock ]] && die "$VM_DIR/qmp.sock exists: is the VM already running? (remove it if not)"
 
 	local disk_opts=cache=none,aio=io_uring
+	local qemu=qemu-system-x86_64 machine=q35 gfx
+	case $GRAPHICS in
+	svga)
+		gfx=(-device vmware-svga)
+		;;
+	reims)
+		# What reims-ctl gives a VM on this device (upstream/reims-vgpu/crates/reims-ctl/src/qemu.rs, module doc):
+		# guest RAM a shared memfd the library maps (required on Linux), allocated up front so no RAM fault stalls a
+		# vCPU; 1 GiB of RAM below 4 GiB, leaving room for the device's 1 GiB BAR 2 (with more, the guest kext finds
+		# no region); the option ROM the device has no default for; four displays, the first plugged in
+		# (connected is a bit mask).
+		qemu=$REIMS/build/qemu/qemu-system-x86_64
+		need "$qemu" "run: vm/reims/build.sh"
+		[[ $GPU =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || die "GPU must be vendor:device in lowercase hex, not $GPU"
+		machine=q35,memory-backend=ram,max-ram-below-4g=1G,dump-guest-core=off
+		gfx=(
+			# QEMU's data files (VNC's keymaps among them) are only generated at install, which reims-vgpu's
+			# make qemu skips; the source tree has the same files, and -L adds it to QEMU's search path.
+			-L "$REIMS/vendor/qemu/pc-bios"
+			-object memory-backend-memfd,id=ram,size="$RAM",share=on,prealloc=on,prealloc-threads=8
+			-vga none
+			-device reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile="$REIMS/firmware/prebuilt/ReimsGraphics.rom",displays=4,connected=1
+		)
+		# The host GPU, as reims-ctl names it (upstream/reims-vgpu/crates/reims-ctl/src/gpu.rs): Mesa's
+		# device-select layer and the Vulkan loader each list it first, and the library opens the first.
+		export MESA_VK_DEVICE_SELECT=$GPU VK_LOADER_DEVICE_SELECT=0x${GPU/:/:0x} REIMS_VGPU_WINDOW=0
+		# The library dlopens the Vulkan loader; vm/reims/shell.nix holds its path.
+		LD_LIBRARY_PATH=$(nix eval --raw --impure --file "$REPO/vm/reims/shell.nix" LD_LIBRARY_PATH) \
+			|| die "cannot read LD_LIBRARY_PATH from vm/reims/shell.nix"
+		export LD_LIBRARY_PATH
+		;;
+	*) die "GRAPHICS must be svga or reims, not $GRAPHICS" ;;
+	esac
 	local args=(
 		-name rootstock-tahoe
 		-enable-kvm -m "$RAM" "${SMP[@]}"
 		# From OSX-KVM's Tahoe line. vendor=GenuineIntel because macOS only runs on Intel CPUs and this is an AMD host;
 		# -pcid because KVM on this Zen 3 host does not offer PCID (QEMU warns otherwise).
 		-cpu Skylake-Client,-hle,-rtm,-pcid,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check
-		-machine q35
+		-machine "$machine"
 		-smbios type=2
 		-drive if=pflash,format=raw,readonly=on,file="$OSX_KVM/OVMF_CODE_4M.fd"
 		-drive if=pflash,format=raw,file="$VARS"
@@ -76,7 +119,7 @@ boot() {
 		-device ide-hd,bus=sata.4,drive=MacHDD
 		-netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22
 		-device virtio-net-pci,netdev=net0,id=net0,mac=52:54:00:c9:18:27
-		-device vmware-svga
+		"${gfx[@]}"
 		-display none
 		-vnc 127.0.0.1:1
 		-qmp unix:"$VM_DIR/qmp.sock",server=on,wait=off
@@ -84,7 +127,7 @@ boot() {
 		"$@"
 	)
 	trap 'rm -f "$VM_DIR/qmp.sock"' EXIT
-	qemu-system-x86_64 "${args[@]}"
+	"$qemu" "${args[@]}"
 }
 
 case "${1:-}" in
@@ -117,7 +160,7 @@ overlay)
 	echo "created $VM_DIR/$2.qcow2 on top of $BASE; never boot the base itself while an overlay depends on it (that corrupts the overlay)"
 	;;
 *)
-	sed -n '4,12p' "$0" >&2
+	sed -n '4,24p' "$0" >&2
 	exit 2
 	;;
 esac
