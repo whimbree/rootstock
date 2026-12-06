@@ -1,0 +1,23 @@
+control-pointer: 32 bytes
+
+0000  18 00 00 00 02 00 00 00 1a 16 08 52 10 02 19 00
+0010  00 00 00 00 20 5e 40 21 00 00 00 00 00 00 2c 40
+
+Control(
+    Control {
+        msg: Some(
+            Pointer(
+                PointerInput {
+                    window: 82,
+                    kind: Press,
+                    x: 120.5,
+                    y: 14.0,
+                    button: 0,
+                    scroll_x: 0.0,
+                    scroll_y: 0.0,
+                    modifiers: 0,
+                },
+            ),
+        ),
+    },
+)

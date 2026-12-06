@@ -80,6 +80,58 @@ public nonisolated enum Lsm_V0_Role: SwiftProtobuf.Enum, Swift.CaseIterable {
 
 }
 
+/// Modifier bits for input messages, as macOS names them. The bridge applies the Linux → macOS policy (Ctrl → Command,
+/// Super → Control; docs/decisions/0003-window-model.md, section 5) before sending.
+public nonisolated enum Lsm_V0_Modifier: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case none // = 0
+  case shift // = 1
+  case control // = 2
+  case option // = 4
+  case command // = 8
+  case capsLock // = 16
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .none
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .none
+    case 1: self = .shift
+    case 2: self = .control
+    case 4: self = .option
+    case 8: self = .command
+    case 16: self = .capsLock
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .none: return 0
+    case .shift: return 1
+    case .control: return 2
+    case .option: return 4
+    case .command: return 8
+    case .capsLock: return 16
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Lsm_V0_Modifier] = [
+    .none,
+    .shift,
+    .control,
+    .option,
+    .command,
+    .capsLock,
+  ]
+
+}
+
 public nonisolated struct Lsm_V0_Control: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -103,11 +155,47 @@ public nonisolated struct Lsm_V0_Control: Sendable {
     set {msg = .windowClosed(newValue)}
   }
 
+  public var pointer: Lsm_V0_PointerInput {
+    get {
+      if case .pointer(let v)? = msg {return v}
+      return Lsm_V0_PointerInput()
+    }
+    set {msg = .pointer(newValue)}
+  }
+
+  public var key: Lsm_V0_KeyInput {
+    get {
+      if case .key(let v)? = msg {return v}
+      return Lsm_V0_KeyInput()
+    }
+    set {msg = .key(newValue)}
+  }
+
+  public var focus: Lsm_V0_Focus {
+    get {
+      if case .focus(let v)? = msg {return v}
+      return Lsm_V0_Focus()
+    }
+    set {msg = .focus(newValue)}
+  }
+
+  public var pressTitleButton: Lsm_V0_PressTitleButton {
+    get {
+      if case .pressTitleButton(let v)? = msg {return v}
+      return Lsm_V0_PressTitleButton()
+    }
+    set {msg = .pressTitleButton(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
     case windowState(Lsm_V0_WindowState)
     case windowClosed(Lsm_V0_WindowClosed)
+    case pointer(Lsm_V0_PointerInput)
+    case key(Lsm_V0_KeyInput)
+    case focus(Lsm_V0_Focus)
+    case pressTitleButton(Lsm_V0_PressTitleButton)
 
   }
 
@@ -164,11 +252,26 @@ public nonisolated struct Lsm_V0_WindowState: Sendable {
   /// owning app, e.g. com.apple.TextEdit
   public var bundleID: String = String()
 
+  /// The window's close / minimize / zoom buttons, in points relative to the window's top-left. The bridge draws
+  /// them itself over `indicator` (docs/decisions/0003-window-model.md, "Decorations").
+  public var titleButtons: [Lsm_V0_TitleButton] = []
+
+  /// Where macOS draws its screen-sharing indicator over the title bar, relative to the window; empty if none.
+  public var indicator: Lsm_V0_Rect {
+    get {_indicator ?? Lsm_V0_Rect()}
+    set {_indicator = newValue}
+  }
+  /// Returns true if `indicator` has been explicitly set.
+  public var hasIndicator: Bool {self._indicator != nil}
+  /// Clears the value of `indicator`. Subsequent reads from it will return its default value.
+  public mutating func clearIndicator() {self._indicator = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _frame: Lsm_V0_Rect? = nil
+  fileprivate var _indicator: Lsm_V0_Rect? = nil
 }
 
 /// Agent → bridge: the window is gone; no PIXELS for it follow.
@@ -184,6 +287,203 @@ public nonisolated struct Lsm_V0_WindowClosed: Sendable {
   public init() {}
 }
 
+public nonisolated struct Lsm_V0_TitleButton: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var kind: Lsm_V0_TitleButton.Kind = .unspecified
+
+  /// points, relative to the window
+  public var rect: Lsm_V0_Rect {
+    get {_rect ?? Lsm_V0_Rect()}
+    set {_rect = newValue}
+  }
+  /// Returns true if `rect` has been explicitly set.
+  public var hasRect: Bool {self._rect != nil}
+  /// Clears the value of `rect`. Subsequent reads from it will return its default value.
+  public mutating func clearRect() {self._rect = nil}
+
+  public var enabled: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum Kind: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+    case unspecified // = 0
+    case close // = 1
+    case minimize // = 2
+    case zoom // = 3
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .unspecified
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .unspecified
+      case 1: self = .close
+      case 2: self = .minimize
+      case 3: self = .zoom
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .unspecified: return 0
+      case .close: return 1
+      case .minimize: return 2
+      case .zoom: return 3
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [Lsm_V0_TitleButton.Kind] = [
+      .unspecified,
+      .close,
+      .minimize,
+      .zoom,
+    ]
+
+  }
+
+  public init() {}
+
+  fileprivate var _rect: Lsm_V0_Rect? = nil
+}
+
+/// Bridge → agent: the pointer over a window. Coordinates are points relative to the window's top-left.
+public nonisolated struct Lsm_V0_PointerInput: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var window: UInt32 = 0
+
+  public var kind: Lsm_V0_PointerInput.Kind = .unspecified
+
+  public var x: Double = 0
+
+  public var y: Double = 0
+
+  /// PRESS/RELEASE: 0 = left, 1 = right, 2 = middle
+  public var button: UInt32 = 0
+
+  /// SCROLL: distance in points as Wayland reports it (wl_pointer.axis): positive y = toward the end of the document
+  /// (content moves up), positive x = toward the right. The agent converts to macOS's wheel sign.
+  public var scrollX: Double = 0
+
+  public var scrollY: Double = 0
+
+  /// Modifier bits
+  public var modifiers: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum Kind: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+    case unspecified // = 0
+    case motion // = 1
+    case press // = 2
+    case release // = 3
+    case scroll // = 4
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .unspecified
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .unspecified
+      case 1: self = .motion
+      case 2: self = .press
+      case 3: self = .release
+      case 4: self = .scroll
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .unspecified: return 0
+      case .motion: return 1
+      case .press: return 2
+      case .release: return 3
+      case .scroll: return 4
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [Lsm_V0_PointerInput.Kind] = [
+      .unspecified,
+      .motion,
+      .press,
+      .release,
+      .scroll,
+    ]
+
+  }
+
+  public init() {}
+}
+
+/// Bridge → agent: a key, as a macOS virtual key code (HIToolbox Events.h, kVK_*), for the focused window.
+public nonisolated struct Lsm_V0_KeyInput: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var window: UInt32 = 0
+
+  public var keyCode: UInt32 = 0
+
+  public var down: Bool = false
+
+  /// an auto-repeat (the host repeats; macOS doesn't repeat injected keys)
+  public var `repeat`: Bool = false
+
+  /// Modifier bits, including the key itself when it is a modifier
+  public var modifiers: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Bridge → agent: the window got keyboard focus on Linux; activate its app and raise it in the guest.
+public nonisolated struct Lsm_V0_Focus: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var window: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Bridge → agent: the user clicked one of the bridge-drawn title-bar buttons (close, zoom). Minimize is handled on
+/// Linux (minimizing in the guest would hide the window in a Dock nobody sees).
+public nonisolated struct Lsm_V0_PressTitleButton: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var window: UInt32 = 0
+
+  public var kind: Lsm_V0_TitleButton.Kind = .unspecified
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 // MARK: - Code below here is support for the SwiftProtobuf runtime.
 
 fileprivate nonisolated let _protobuf_package = "lsm.v0"
@@ -192,9 +492,13 @@ nonisolated extension Lsm_V0_Role: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0ROLE_UNSPECIFIED\0\u{1}ROLE_TOPLEVEL\0\u{1}ROLE_DIALOG\0\u{1}ROLE_SHEET\0\u{1}ROLE_UTILITY\0\u{1}ROLE_MENU\0\u{1}ROLE_TOOLTIP\0")
 }
 
+nonisolated extension Lsm_V0_Modifier: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MODIFIER_NONE\0\u{1}MODIFIER_SHIFT\0\u{1}MODIFIER_CONTROL\0\u{2}\u{2}MODIFIER_OPTION\0\u{2}\u{4}MODIFIER_COMMAND\0\u{2}\u{8}MODIFIER_CAPS_LOCK\0")
+}
+
 nonisolated extension Lsm_V0_Control: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Control"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_state\0\u{3}window_closed\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_state\0\u{3}window_closed\0\u{1}pointer\0\u{1}key\0\u{1}focus\0\u{3}press_title_button\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -228,6 +532,58 @@ nonisolated extension Lsm_V0_Control: SwiftProtobuf.Message, SwiftProtobuf._Mess
           self.msg = .windowClosed(v)
         }
       }()
+      case 3: try {
+        var v: Lsm_V0_PointerInput?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .pointer(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .pointer(v)
+        }
+      }()
+      case 4: try {
+        var v: Lsm_V0_KeyInput?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .key(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .key(v)
+        }
+      }()
+      case 5: try {
+        var v: Lsm_V0_Focus?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .focus(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .focus(v)
+        }
+      }()
+      case 6: try {
+        var v: Lsm_V0_PressTitleButton?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .pressTitleButton(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .pressTitleButton(v)
+        }
+      }()
       default: break
       }
     }
@@ -246,6 +602,22 @@ nonisolated extension Lsm_V0_Control: SwiftProtobuf.Message, SwiftProtobuf._Mess
     case .windowClosed?: try {
       guard case .windowClosed(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    }()
+    case .pointer?: try {
+      guard case .pointer(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    }()
+    case .key?: try {
+      guard case .key(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    }()
+    case .focus?: try {
+      guard case .focus(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    }()
+    case .pressTitleButton?: try {
+      guard case .pressTitleButton(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
     }()
     case nil: break
     }
@@ -306,7 +678,7 @@ nonisolated extension Lsm_V0_Rect: SwiftProtobuf.Message, SwiftProtobuf._Message
 
 nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WindowState"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}role\0\u{1}parent\0\u{1}title\0\u{1}frame\0\u{1}pid\0\u{3}bundle_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}role\0\u{1}parent\0\u{1}title\0\u{1}frame\0\u{1}pid\0\u{3}bundle_id\0\u{3}title_buttons\0\u{1}indicator\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -321,6 +693,8 @@ nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._
       case 5: try { try decoder.decodeSingularMessageField(value: &self._frame) }()
       case 6: try { try decoder.decodeSingularInt32Field(value: &self.pid) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.bundleID) }()
+      case 8: try { try decoder.decodeRepeatedMessageField(value: &self.titleButtons) }()
+      case 9: try { try decoder.decodeSingularMessageField(value: &self._indicator) }()
       default: break
       }
     }
@@ -352,6 +726,12 @@ nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.bundleID.isEmpty {
       try visitor.visitSingularStringField(value: self.bundleID, fieldNumber: 7)
     }
+    if !self.titleButtons.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.titleButtons, fieldNumber: 8)
+    }
+    try { if let v = self._indicator {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -363,6 +743,8 @@ nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs._frame != rhs._frame {return false}
     if lhs.pid != rhs.pid {return false}
     if lhs.bundleID != rhs.bundleID {return false}
+    if lhs.titleButtons != rhs.titleButtons {return false}
+    if lhs._indicator != rhs._indicator {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -393,6 +775,238 @@ nonisolated extension Lsm_V0_WindowClosed: SwiftProtobuf.Message, SwiftProtobuf.
 
   public static func ==(lhs: Lsm_V0_WindowClosed, rhs: Lsm_V0_WindowClosed) -> Bool {
     if lhs.id != rhs.id {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_TitleButton: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".TitleButton"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}rect\0\u{1}enabled\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._rect) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.enabled) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if self.kind != .unspecified {
+      try visitor.visitSingularEnumField(value: self.kind, fieldNumber: 1)
+    }
+    try { if let v = self._rect {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    if self.enabled != false {
+      try visitor.visitSingularBoolField(value: self.enabled, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_TitleButton, rhs: Lsm_V0_TitleButton) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs._rect != rhs._rect {return false}
+    if lhs.enabled != rhs.enabled {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_TitleButton.Kind: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0KIND_UNSPECIFIED\0\u{1}KIND_CLOSE\0\u{1}KIND_MINIMIZE\0\u{1}KIND_ZOOM\0")
+}
+
+nonisolated extension Lsm_V0_PointerInput: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".PointerInput"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}window\0\u{1}kind\0\u{1}x\0\u{1}y\0\u{1}button\0\u{3}scroll_x\0\u{3}scroll_y\0\u{1}modifiers\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.window) }()
+      case 2: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
+      case 3: try { try decoder.decodeSingularDoubleField(value: &self.x) }()
+      case 4: try { try decoder.decodeSingularDoubleField(value: &self.y) }()
+      case 5: try { try decoder.decodeSingularUInt32Field(value: &self.button) }()
+      case 6: try { try decoder.decodeSingularDoubleField(value: &self.scrollX) }()
+      case 7: try { try decoder.decodeSingularDoubleField(value: &self.scrollY) }()
+      case 8: try { try decoder.decodeSingularUInt32Field(value: &self.modifiers) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.window != 0 {
+      try visitor.visitSingularUInt32Field(value: self.window, fieldNumber: 1)
+    }
+    if self.kind != .unspecified {
+      try visitor.visitSingularEnumField(value: self.kind, fieldNumber: 2)
+    }
+    if self.x.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.x, fieldNumber: 3)
+    }
+    if self.y.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.y, fieldNumber: 4)
+    }
+    if self.button != 0 {
+      try visitor.visitSingularUInt32Field(value: self.button, fieldNumber: 5)
+    }
+    if self.scrollX.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.scrollX, fieldNumber: 6)
+    }
+    if self.scrollY.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.scrollY, fieldNumber: 7)
+    }
+    if self.modifiers != 0 {
+      try visitor.visitSingularUInt32Field(value: self.modifiers, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_PointerInput, rhs: Lsm_V0_PointerInput) -> Bool {
+    if lhs.window != rhs.window {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.x != rhs.x {return false}
+    if lhs.y != rhs.y {return false}
+    if lhs.button != rhs.button {return false}
+    if lhs.scrollX != rhs.scrollX {return false}
+    if lhs.scrollY != rhs.scrollY {return false}
+    if lhs.modifiers != rhs.modifiers {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_PointerInput.Kind: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0KIND_UNSPECIFIED\0\u{1}KIND_MOTION\0\u{1}KIND_PRESS\0\u{1}KIND_RELEASE\0\u{1}KIND_SCROLL\0")
+}
+
+nonisolated extension Lsm_V0_KeyInput: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".KeyInput"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}window\0\u{3}key_code\0\u{1}down\0\u{1}repeat\0\u{1}modifiers\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.window) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.keyCode) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.down) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.`repeat`) }()
+      case 5: try { try decoder.decodeSingularUInt32Field(value: &self.modifiers) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.window != 0 {
+      try visitor.visitSingularUInt32Field(value: self.window, fieldNumber: 1)
+    }
+    if self.keyCode != 0 {
+      try visitor.visitSingularUInt32Field(value: self.keyCode, fieldNumber: 2)
+    }
+    if self.down != false {
+      try visitor.visitSingularBoolField(value: self.down, fieldNumber: 3)
+    }
+    if self.`repeat` != false {
+      try visitor.visitSingularBoolField(value: self.`repeat`, fieldNumber: 4)
+    }
+    if self.modifiers != 0 {
+      try visitor.visitSingularUInt32Field(value: self.modifiers, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_KeyInput, rhs: Lsm_V0_KeyInput) -> Bool {
+    if lhs.window != rhs.window {return false}
+    if lhs.keyCode != rhs.keyCode {return false}
+    if lhs.down != rhs.down {return false}
+    if lhs.`repeat` != rhs.`repeat` {return false}
+    if lhs.modifiers != rhs.modifiers {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_Focus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".Focus"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}window\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.window) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.window != 0 {
+      try visitor.visitSingularUInt32Field(value: self.window, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_Focus, rhs: Lsm_V0_Focus) -> Bool {
+    if lhs.window != rhs.window {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_PressTitleButton: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".PressTitleButton"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}window\0\u{1}kind\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.window) }()
+      case 2: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.window != 0 {
+      try visitor.visitSingularUInt32Field(value: self.window, fieldNumber: 1)
+    }
+    if self.kind != .unspecified {
+      try visitor.visitSingularEnumField(value: self.kind, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_PressTitleButton, rhs: Lsm_V0_PressTitleButton) -> Bool {
+    if lhs.window != rhs.window {return false}
+    if lhs.kind != rhs.kind {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

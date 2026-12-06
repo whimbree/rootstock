@@ -24,6 +24,8 @@ Control(
                     ),
                     pid: 820,
                     bundle_id: "com.apple.TextEdit",
+                    title_buttons: [],
+                    indicator: None,
                 },
             ),
         ),

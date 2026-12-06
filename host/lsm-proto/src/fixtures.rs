@@ -20,6 +20,8 @@ fn window_state() -> pb::WindowState {
         frame: Some(pb::Rect { x: 242, y: 106, width: 673, height: 439 }),
         pid: 820,
         bundle_id: "com.apple.TextEdit".into(),
+        title_buttons: vec![],
+        indicator: None,
     }
 }
 
@@ -65,6 +67,35 @@ pub fn all() -> Vec<Fixture> {
         Fixture {
             name: "control-window-closed",
             message: Message::Control(pb::Control { msg: Some(control::Msg::WindowClosed(pb::WindowClosed { id: 82 })) }),
+            exact_encoding: true,
+        },
+        Fixture {
+            name: "control-key",
+            message: Message::Control(pb::Control {
+                msg: Some(control::Msg::Key(pb::KeyInput {
+                    window: 82,
+                    key_code: 0x08,
+                    down: true,
+                    repeat: false,
+                    modifiers: pb::Modifier::Command as u32 | pb::Modifier::Shift as u32,
+                })),
+            }),
+            exact_encoding: true,
+        },
+        Fixture {
+            name: "control-pointer",
+            message: Message::Control(pb::Control {
+                msg: Some(control::Msg::Pointer(pb::PointerInput {
+                    window: 82,
+                    kind: pb::pointer_input::Kind::Press as i32,
+                    x: 120.5,
+                    y: 14.0,
+                    button: 0,
+                    scroll_x: 0.0,
+                    scroll_y: 0.0,
+                    modifiers: 0,
+                })),
+            }),
             exact_encoding: true,
         },
         Fixture {

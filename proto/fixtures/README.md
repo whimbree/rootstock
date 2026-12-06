@@ -13,6 +13,8 @@ encoding the values gives the bytes.
 | `hello-agent` | agent HELLO, no secret | yes |
 | `control-window-state` | CONTROL with a `WindowState` (TextEdit's `doc.txt`) | yes |
 | `control-window-closed` | CONTROL with a `WindowClosed` | yes |
+| `control-key` | CONTROL with a `KeyInput` (Command+Shift+C, down) | yes |
+| `control-pointer` | CONTROL with a `PointerInput` (left press at 120.5, 14) | yes |
 | `pixels-raw` | PIXELS, one raw 2×2 rectangle in a 4×3 surface at 2× | yes |
 | `pixels-lz4` | PIXELS, one LZ4 8×4 rectangle (written by `lz4_flex`) | no: LZ4 encoders may differ |
 | `goodbye-bad-secret` | GOODBYE, code 3 | yes |

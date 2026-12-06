@@ -31,6 +31,22 @@ private func fixtures() -> [(String, Message, Bool)] {
 		("hello-agent", .hello(Hello(role: .agent, secret: [], build: "agent-test")), true),
 		("control-window-state", .control(.with { $0.windowState = ws }), true),
 		("control-window-closed", .control(.with { $0.windowClosed = closed }), true),
+		("control-key", .control(.with {
+			$0.key = .with {
+				$0.window = 82
+				$0.keyCode = 0x08
+				$0.down = true
+				$0.modifiers = UInt32(Lsm_V0_Modifier.command.rawValue | Lsm_V0_Modifier.shift.rawValue)
+			}
+		}), true),
+		("control-pointer", .control(.with {
+			$0.pointer = .with {
+				$0.window = 82
+				$0.kind = .press
+				$0.x = 120.5
+				$0.y = 14
+			}
+		}), true),
 		("pixels-raw", .pixels(Pixels(windowID: 82, sequence: 7, width: 4, height: 3, scaleX100: 200,
 			rects: [PixelRect(x: 1, y: 1, w: 2, h: 2, encoding: .raw, data: Array(0..<16))])), true),
 		("goodbye-bad-secret", .goodbye(Goodbye(code: .badSecret, reason: "bad secret")), true),

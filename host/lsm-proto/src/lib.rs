@@ -4,9 +4,10 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
-/// Control messages generated from proto/lsm.proto.
 pub mod fixtures;
+pub mod keymap;
 
+/// Control messages generated from proto/lsm.proto.
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/lsm.v0.rs"));
 }

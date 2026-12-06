@@ -11,6 +11,10 @@ message Control {
   oneof msg {
     WindowState window_state = 1;
     WindowClosed window_closed = 2;
+    PointerInput pointer = 3;
+    KeyInput key = 4;
+    Focus focus = 5;
+    PressTitleButton press_title_button = 6;
   }
 }
 
@@ -41,9 +45,79 @@ message WindowState {
   Rect frame = 5;         // in guest points
   int32 pid = 6;          // owning process
   string bundle_id = 7;   // owning app, e.g. com.apple.TextEdit
+  // The window's close / minimize / zoom buttons, in points relative to the window's top-left. The bridge draws
+  // them itself over `indicator` (docs/decisions/0003-window-model.md, "Decorations").
+  repeated TitleButton title_buttons = 8;
+  // Where macOS draws its screen-sharing indicator over the title bar, relative to the window; empty if none.
+  Rect indicator = 9;
 }
 
 // Agent → bridge: the window is gone; no PIXELS for it follow.
 message WindowClosed {
   uint32 id = 1;
+}
+
+message TitleButton {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_CLOSE = 1;
+    KIND_MINIMIZE = 2;
+    KIND_ZOOM = 3;
+  }
+  Kind kind = 1;
+  Rect rect = 2;     // points, relative to the window
+  bool enabled = 3;
+}
+
+// Modifier bits for input messages, as macOS names them. The bridge applies the Linux → macOS policy (Ctrl → Command,
+// Super → Control; docs/decisions/0003-window-model.md, section 5) before sending.
+enum Modifier {
+  MODIFIER_NONE = 0;
+  MODIFIER_SHIFT = 1;
+  MODIFIER_CONTROL = 2;
+  MODIFIER_OPTION = 4;
+  MODIFIER_COMMAND = 8;
+  MODIFIER_CAPS_LOCK = 16;
+}
+
+// Bridge → agent: the pointer over a window. Coordinates are points relative to the window's top-left.
+message PointerInput {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_MOTION = 1;
+    KIND_PRESS = 2;
+    KIND_RELEASE = 3;
+    KIND_SCROLL = 4;
+  }
+  uint32 window = 1;
+  Kind kind = 2;
+  double x = 3;
+  double y = 4;
+  uint32 button = 5;      // PRESS/RELEASE: 0 = left, 1 = right, 2 = middle
+  // SCROLL: distance in points as Wayland reports it (wl_pointer.axis): positive y = toward the end of the document
+  // (content moves up), positive x = toward the right. The agent converts to macOS's wheel sign.
+  double scroll_x = 6;
+  double scroll_y = 7;
+  uint32 modifiers = 8;   // Modifier bits
+}
+
+// Bridge → agent: a key, as a macOS virtual key code (HIToolbox Events.h, kVK_*), for the focused window.
+message KeyInput {
+  uint32 window = 1;
+  uint32 key_code = 2;
+  bool down = 3;
+  bool repeat = 4;        // an auto-repeat (the host repeats; macOS doesn't repeat injected keys)
+  uint32 modifiers = 5;   // Modifier bits, including the key itself when it is a modifier
+}
+
+// Bridge → agent: the window got keyboard focus on Linux; activate its app and raise it in the guest.
+message Focus {
+  uint32 window = 1;
+}
+
+// Bridge → agent: the user clicked one of the bridge-drawn title-bar buttons (close, zoom). Minimize is handled on
+// Linux (minimizing in the guest would hide the window in a Dock nobody sees).
+message PressTitleButton {
+  uint32 window = 1;
+  TitleButton.Kind kind = 2;
 }

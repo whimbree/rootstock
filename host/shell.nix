@@ -8,4 +8,6 @@ pkgs.mkShell {
   nativeBuildInputs = [ pkgs.pkg-config pkgs.protobuf ];
   buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
   PROTOC = "${pkgs.protobuf}/bin/protoc";
+  # Reference for proto/keymap.tsv (lsm-proto/tests/keymap.rs).
+  LINUX_INPUT_EVENT_CODES = "${pkgs.linuxHeaders}/include/linux/input-event-codes.h";
 }
