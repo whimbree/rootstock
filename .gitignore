@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# VM disks, installers and firmware variables: user-provided Apple material and large images.
+/vm/**/*.raw
+/vm/**/*.qcow2
+/vm/**/*.img
+/vm/**/*.iso
+/vm/**/*.dmg
+/vm/**/*.fd
+
+# Build output.
+target/
