@@ -3,8 +3,8 @@
 Current macOS apps running as ordinary windows on a Linux desktop, on an x86 PC. This file is the plan: where we are
 going, in what order, what "done" means for each step, and what we already know. `AGENTS.md` has the working rules.
 
-> **Status:** S0 (repository setup) and M2 (macOS 26 VM under QEMU, with Metal via reims) done 2026-12-06. Current
-> step: M3 (virtio survey). *(Update this line whenever a milestone starts or finishes.)*
+> **Status:** S0 (repository setup), M2 (macOS 26 VM under QEMU, with Metal via reims) and M3 (virtio survey; D1:
+> write no virtio drivers) done 2026-12-06. Current step: M4 (LSM v0), starting with D6 and D7. *(Update this line whenever a milestone starts or finishes.)*
 
 > Name note: "LSM" collides with the kernel's Linux Security Modules. Fine as a working name; rename before publishing.
 
@@ -189,7 +189,8 @@ The window model (the hard part):
   re-prompts periodically for screen capture (Sequoia added this). Auto-login so nothing waits at the login window.
 - **Security.** The agent sees the screen and injects input: bind it to the host-only network and require a shared
   secret, from v0.
-- File sharing: SMB/NFS share from the host, unless M3 finds virtio-fs.
+- File sharing: virtio-fs or 9P (M3 found both; `docs/decisions/0002-virtio-drivers.md`); both need the TCC
+  network-volume grant. Channel: vsock works out of the box.
 - Order: (1) one window visible, (2) input with focus sync, (3) clipboard, (4) launcher + several windows with
   popups/dialogs placed right, (5) menus, (6) files.
 - **Done when:** TextEdit as its own Linux window — typing, clipboard both ways, its Format menu usable, its Save sheet
@@ -378,7 +379,7 @@ Metal API → Metal plugin (xnulinux gpu/xnu-cpu-metal pattern; AdrenoMetal shim
 | ID | Question | Decided by | Options |
 |---|---|---|---|
 | D0 | License for LSM's own code | S0 | **Decided: GPL-2.0-or-later** (0001) |
-| D1 | Which virtio drivers must we write ourselves? | M3 | Per device: none / blk / net / input / vsock / fs |
+| D1 | Which virtio drivers must we write ourselves? | M3 | Per device: none / blk / net / input / vsock / fs. **Decided: none** (`0002`) |
 | D2 | Which Rust VMM (if D5 leaves QEMU)? | M6 spike | Cloud Hypervisor / crosvm / own on rust-vmm |
 | D3 | Where does translated macOS lose time? | M7 | PAC / kernel+memory checks / app code / GPU / I/O |
 | D4 | Go for engine 3? | D3 (vs the pre-registered threshold) + Q2 + Q4 + Q5 risks | Go / no-go |
@@ -394,7 +395,7 @@ Record every decision as a short file in `docs/decisions/NNNN-title.md` (context
 
 - [x] **G0** Repository on GitHub and D0. *(S0)*
 - [x] **G1** macOS 26 VM: Tahoe desktop, SSH, recorded snapshot method, Metal via reims or a recorded no-Metal decision. *(M2)*
-- [ ] **G2** Virtio survey verdicts + `fio` baseline → D1. *(M3)*
+- [x] **G2** Virtio survey verdicts + `fio` baseline → D1. *(M3)*
 - [ ] **G3** D6 and D7 written. *(M4)*
 - [ ] **G4** One macOS window as a Linux window, with input and focus sync. *(M4)*
 - [ ] **G5** LSM v0: TextEdit with typing, clipboard, menus and an attached Save sheet; launcher; files. *(M4)*
@@ -449,7 +450,10 @@ Record every decision as a short file in `docs/decisions/NNNN-title.md` (context
 Engine 1 / product:
 - ~~Does reims's guest driver support Tahoe 26? (M2)~~ Yes: macOS 26.4 and later, Metal 3 on 26.7.3 (2026-12-06).
 - Which SMBIOS models does Tahoe accept; which works best in a VM? (M2) `iMac19,1` works; others untested.
-- What do Tahoe's own virtio kexts match: modern/legacy blk and net, vsock, virtio-fs, input? (M3)
+- ~~What do Tahoe's own virtio kexts match?~~ All common types on the modern interface; legacy blk panics, legacy
+  net misreads its config; no virtio-gpu (`docs/decisions/0002-virtio-drivers.md`).
+- virtio-fs writes from macOS: failed with an unprivileged virtiofsd (EPERM, then EINVAL on Mkdir with a user
+  namespace). Which host setup makes them work? (M4)
 - Does ScreenCaptureKit capture covered windows, and work well with reims / a plain framebuffer? (M4)
 - Does Tahoe still periodically re-prompt for screen capture permission? (M4)
 - crosvm UEFI boot on x86 with OVMF? (M6)

@@ -1,0 +1,39 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+;
+; Raw-disk baseline for comparing a VM's disk transports (AHCI vs virtio-blk), run inside the macOS guest against a
+; whole scratch disk: DEV=/dev/rdiskN fio disk-baseline.fio. Writes over the entire device: scratch disks only.
+; macOS has no libaio, so posixaio supplies the queue depth; direct=1 is F_NOCACHE there.
+; Four phases, one after the other (stonewall), 20 s each after 2 s of ramp.
+
+[global]
+filename=${DEV}
+ioengine=posixaio
+direct=1
+time_based=1
+runtime=20
+ramp_time=2
+group_reporting=1
+
+[randread-4k-qd32]
+rw=randread
+bs=4k
+iodepth=32
+stonewall
+
+[randwrite-4k-qd32]
+rw=randwrite
+bs=4k
+iodepth=32
+stonewall
+
+[read-1m-qd8]
+rw=read
+bs=1m
+iodepth=8
+stonewall
+
+[write-1m-qd8]
+rw=write
+bs=1m
+iodepth=8
+stonewall

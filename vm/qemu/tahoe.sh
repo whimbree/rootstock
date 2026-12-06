@@ -6,7 +6,8 @@
 # Usage:
 #   tahoe.sh create            create the raw base disk and a writable copy of the UEFI variables
 #   tahoe.sh install           boot the base disk with the Tahoe recovery image attached
-#   tahoe.sh run [overlay]     boot the base disk, or a qcow2 overlay on top of it (see `overlay`)
+#   tahoe.sh run [overlay] [-- QEMU args]
+#                              boot the base disk, or a qcow2 overlay on top of it (see `overlay`), with extra devices
 #   tahoe.sh overlay <name>    create <name>.qcow2 on top of the base disk (experiments; delete it to roll back)
 #
 # Files live in $VM_DIR (default ~/vms/rootstock); the recovery image is expected at $VM_DIR/install/BaseSystem.img
@@ -146,11 +147,17 @@ install)
 		-device ide-hd,bus=sata.3,drive=InstallMedia
 	;;
 run)
-	if [[ -n ${2:-} ]]; then
-		boot "$VM_DIR/$2.qcow2" qcow2
-	else
-		boot "$BASE" raw
+	shift
+	disk=("$BASE" raw)
+	if [[ -n ${1:-} && $1 != -- ]]; then
+		disk=("$VM_DIR/$1.qcow2" qcow2)
+		shift
 	fi
+	if [[ -n ${1:-} ]]; then
+		[[ $1 == -- ]] || die "usage: tahoe.sh run [overlay] [-- extra QEMU arguments]"
+		shift
+	fi
+	boot "${disk[@]}" "$@"
 	;;
 overlay)
 	[[ -n ${2:-} ]] || die "usage: tahoe.sh overlay <name>"
@@ -160,7 +167,7 @@ overlay)
 	echo "created $VM_DIR/$2.qcow2 on top of $BASE; never boot the base itself while an overlay depends on it (that corrupts the overlay)"
 	;;
 *)
-	sed -n '4,24p' "$0" >&2
+	sed -n '4,25p' "$0" >&2
 	exit 2
 	;;
 esac

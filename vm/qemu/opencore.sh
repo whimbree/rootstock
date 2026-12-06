@@ -13,7 +13,10 @@
 #     copied into EFI/OC/Kexts and appended to Kernel/Add in the order its set.toml lists them. They drive the
 #     reims-graphics-pci device (PCI 1234:5247) and stay idle on a VM without one.
 #
-# Needs: qemu-img, sfdisk, mtools, python3. Usage: opencore.sh
+# BOOT_ARGS="..." replaces the kernel's boot-args (upstream's: keepsyms=1), e.g. BOOT_ARGS="keepsyms=1 -v serial=3"
+# for a verbose boot with the kernel's console on the serial port (serial.log), to read a panic.
+#
+# Needs: qemu-img, sfdisk, mtools, python3. Usage: [BOOT_ARGS=...] opencore.sh
 
 set -euo pipefail
 
@@ -38,7 +41,8 @@ start=$(sfdisk -d "$work/oc.raw" | awk -F'[=,]' '/oc.raw1 :/ {gsub(/ /, "", $2);
 img="$work/oc.raw@@$((start * 512))"
 
 mcopy -n -i "$img" ::/EFI/OC/config.plist "$work/config.plist"
-python3 -I "$HERE/opencore-config.py" "$work/config.plist" "$KEXTS/set.toml" "$work/config.new" >"$work/bundles"
+python3 -I "$HERE/opencore-config.py" "$work/config.plist" "$KEXTS/set.toml" "$work/config.new" ${BOOT_ARGS+"$BOOT_ARGS"} \
+	>"$work/bundles"
 mcopy -o -i "$img" "$work/config.new" ::/EFI/OC/config.plist
 while read -r bundle; do
 	mcopy -s -n -i "$img" "$KEXTS/$bundle" ::/EFI/OC/Kexts/ || { echo "opencore.sh: copying $bundle failed" >&2; exit 1; }
@@ -46,4 +50,4 @@ done <"$work/bundles"
 
 mkdir -p "$VM_DIR"
 qemu-img convert -O qcow2 "$work/oc.raw" "$OUT"
-echo "built $OUT (ScanPolicy 0x301; reims-vgpu kexts: $(paste -sd' ' "$work/bundles"))"
+echo "built $OUT (ScanPolicy 0x301; reims-vgpu kexts: $(paste -sd' ' "$work/bundles"); boot-args: ${BOOT_ARGS-upstream})"
