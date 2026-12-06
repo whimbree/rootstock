@@ -23,6 +23,9 @@ final class Session: @unchecked Sendable {
 	private var states: [CGWindowID: Lsm_V0_WindowState] = [:]
 	/// Windows skipped because Accessibility doesn't list them (logged once each).
 	private var skipped: Set<CGWindowID> = []
+	/// What input needs per window: its AX element and buttons, its frame, its process.
+	private var info: [CGWindowID: (ax: AXWindowInfo, frame: CGRect, pid: pid_t)] = [:]
+	private let injector = Injector()
 
 	init(fd: Int32, bundleID: String, onEnd: @escaping () -> Void) {
 		self.fd = fd
@@ -87,8 +90,47 @@ final class Session: @unchecked Sendable {
 
 	private func close(_ id: CGWindowID) {
 		guard states.removeValue(forKey: id) != nil else { return }
+		info[id] = nil
+		injector.windowClosed(id)
 		streams.removeValue(forKey: id)?.stop()
 		send(.control(.with { $0.windowClosed = .with { $0.id = id } }))
+	}
+
+	fileprivate func windowInfo(_ id: CGWindowID) -> (ax: AXWindowInfo, frame: CGRect, pid: pid_t)? {
+		guard let i = info[id] else {
+			log("input for window \(id), which isn't streamed (closed meanwhile?): ignored")
+			return nil
+		}
+		return i
+	}
+
+	fileprivate func raise(_ id: CGWindowID, _ i: (ax: AXWindowInfo, frame: CGRect, pid: pid_t), force: Bool) {
+		injector.raise(id, element: i.ax.element, pid: i.pid, force: force)
+	}
+
+	fileprivate func pointer(_ p: Lsm_V0_PointerInput) {
+		guard let i = windowInfo(p.window) else { return }
+		// Section 2 of the window-model decision: raise before a click, so it hits this window in the guest.
+		if p.kind == .press { raise(p.window, i, force: false) }
+		injector.pointer(p, origin: i.frame.origin)
+	}
+
+	fileprivate func injectorKey(_ k: Lsm_V0_KeyInput) {
+		guard windowInfo(k.window) != nil else { return }
+		injector.key(k)
+	}
+
+	/// Close: AXPress on the real button. Zoom: AXZoomWindow (macOS 26's green button means full screen, which would
+	/// make a new Space in the guest; zoom fills the guest display instead).
+	fileprivate func pressTitleButton(_ b: Lsm_V0_PressTitleButton) {
+		guard let i = windowInfo(b.window) else { return }
+		guard let button = i.ax.titleButtons.first(where: { $0.kind == b.kind }) else {
+			log("window \(b.window) has no \(b.kind) button")
+			return
+		}
+		let action = b.kind == .zoom ? "AXZoomWindow" : kAXPressAction
+		let r = AXUIElementPerformAction(button.element, action as CFString)
+		if r != .success { log("window \(b.window): \(action) on \(b.kind) failed: AXError \(r.rawValue)") }
 	}
 
 	private func refresh() {
@@ -113,11 +155,13 @@ final class Session: @unchecked Sendable {
 		}
 		var axByPid: [pid_t: [AXWindowInfo]] = [:]
 		var windows: [(SCWindow, AXWindowInfo)] = []
+		var indicators: [CGRect] = []
 		for w in candidates {
 			let pid = w.owningApplication?.processID ?? 0
 			let axs = axByPid[pid] ?? axWindows(pid: pid)
 			axByPid[pid] = axs
 			if let ax = axs.first(where: { sameFrame($0.frame, w.frame) }), ax.isSharingIndicator {
+				indicators.append(w.frame)
 				if skipped.insert(w.windowID).inserted { log("window \(w.windowID): skipped, screen-sharing indicator") }
 			} else if let ax = axs.first(where: { sameFrame($0.frame, w.frame) }) {
 				windows.append((w, ax))
@@ -147,7 +191,22 @@ final class Session: @unchecked Sendable {
 				}
 				$0.pid = w.owningApplication?.processID ?? 0
 				$0.bundleID = bundleID
+				let o = w.frame.origin
+				$0.titleButtons = ax.titleButtons.map { b in
+					.with {
+						$0.kind = b.kind
+						$0.rect = relative(b.frame, to: o)
+						$0.enabled = b.enabled
+					}
+				}
+				// Windows overlap in the guest, so another window's indicator can lie inside this frame: this window's is the
+				// one over all of its own buttons.
+				let centres = ax.titleButtons.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
+				if !centres.isEmpty, let i = indicators.first(where: { r in centres.allSatisfy { r.contains($0) } }) {
+					$0.indicator = relative(i, to: o)
+				}
 			}
+			info[w.windowID] = (ax, w.frame, w.owningApplication?.processID ?? 0)
 			let old = states[w.windowID]
 			if old == state { continue }
 			states[w.windowID] = state
@@ -166,6 +225,34 @@ final class Session: @unchecked Sendable {
 				streams[w.windowID] = s
 				s.start(w)
 			}
+		}
+	}
+}
+
+private func relative(_ r: CGRect, to o: CGPoint) -> Lsm_V0_Rect {
+	.with {
+		$0.x = Int32((r.minX - o.x).rounded())
+		$0.y = Int32((r.minY - o.y).rounded())
+		$0.width = UInt32(r.width.rounded())
+		$0.height = UInt32(r.height.rounded())
+	}
+}
+
+extension Session {
+	/// A control message from the bridge (main queue).
+	func control(_ c: Lsm_V0_Control) {
+		switch c.msg {
+		case .pointer(let p): pointer(p)
+		case .key(let k): injectorKey(k)
+		case .focus(let f):
+			guard let i = windowInfo(f.window) else { return }
+			raise(f.window, i, force: true)
+		case .pressTitleButton(let b): pressTitleButton(b)
+		case .windowState, .windowClosed:
+			send(.goodbye(Goodbye(code: .protocolError, reason: "window state from the bridge")))
+			end("bridge sent window state")
+		case nil:
+			break  // spec.md, "Control messages": unknown cases are skipped
 		}
 	}
 }

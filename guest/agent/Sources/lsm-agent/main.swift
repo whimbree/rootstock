@@ -118,7 +118,7 @@ func serve(_ fd: Int32, cid: UInt32) {
 		do {
 			switch try readMessage(fd) {
 			case .goodbye(let g): session.end("bridge said goodbye: \(g.code) \(g.reason)")
-			case .control(let c): log("control from bridge (nothing handles it yet): \(c)")
+			case .control(let c): DispatchQueue.main.async { session.control(c) }
 			case .hello, .pixels:
 				session.send(.goodbye(Goodbye(code: .protocolError, reason: "unexpected frame from the bridge")))
 				session.end("unexpected frame from the bridge")

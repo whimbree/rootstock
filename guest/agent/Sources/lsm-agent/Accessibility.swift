@@ -8,7 +8,15 @@ import ApplicationServices
 import Foundation
 import LSMProto
 
+struct AXTitleButton {
+	let kind: Lsm_V0_TitleButton.Kind
+	let frame: CGRect  // global points
+	let enabled: Bool
+	let element: AXUIElement
+}
+
 struct AXWindowInfo {
+	let element: AXUIElement
 	let frame: CGRect
 	let role: Lsm_V0_Role
 	/// The frame of the window a sheet hangs from.
@@ -17,6 +25,8 @@ struct AXWindowInfo {
 	/// macOS 26 puts a small window holding one button (AX title "WindowSharingSessionButton") over the title bar of
 	/// every window being captured: our own capture makes it. AX lists it as an AXDialog titled "Window".
 	let isSharingIndicator: Bool
+	/// Close / minimize / zoom (macOS 26: the "full screen" button), from the window's AX children.
+	let titleButtons: [AXTitleButton]
 }
 
 private func attribute(_ e: AXUIElement, _ name: String) -> AnyObject? {
@@ -56,12 +66,24 @@ func axWindows(pid: pid_t) -> [AXWindowInfo] {
 		let children = (attribute(w, kAXChildrenAttribute) as? [AXUIElement]) ?? []
 		let indicator = children.count == 1
 			&& (attribute(children[0], kAXTitleAttribute) as? String) == "WindowSharingSessionButton"
-		out.append(AXWindowInfo(frame: f, role: role(w), parentFrame: nil,
-			title: attribute(w, kAXTitleAttribute) as? String ?? "", isSharingIndicator: indicator))
+		let buttons = children.compactMap { c -> AXTitleButton? in
+			let kind: Lsm_V0_TitleButton.Kind
+			switch attribute(c, kAXSubroleAttribute) as? String {
+			case kAXCloseButtonSubrole: kind = .close
+			case kAXMinimizeButtonSubrole: kind = .minimize
+			case kAXFullScreenButtonSubrole, kAXZoomButtonSubrole: kind = .zoom
+			default: return nil
+			}
+			guard let bf = frame(c) else { return nil }
+			return AXTitleButton(kind: kind, frame: bf, enabled: (attribute(c, kAXEnabledAttribute) as? Bool) ?? false, element: c)
+		}
+		out.append(AXWindowInfo(element: w, frame: f, role: role(w), parentFrame: nil,
+			title: attribute(w, kAXTitleAttribute) as? String ?? "", isSharingIndicator: indicator, titleButtons: buttons))
 		for c in children
 		where (attribute(c, kAXRoleAttribute) as? String) == kAXSheetRole {
 			guard let cf = frame(c) else { continue }
-			out.append(AXWindowInfo(frame: cf, role: .sheet, parentFrame: f, title: "", isSharingIndicator: false))
+			out.append(AXWindowInfo(element: c, frame: cf, role: .sheet, parentFrame: f, title: "", isSharingIndicator: false,
+				titleButtons: []))
 		}
 	}
 	return out

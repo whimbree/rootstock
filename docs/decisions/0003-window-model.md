@@ -51,9 +51,10 @@ evidence used, so mistakes are visible.
 Decided 2026-12-06 (the human, after seeing the first windows): **macOS windows keep their own decorations.** The
 bridge creates its toplevels client-side-decorated (`ClientOnly`: it never asks for a server title bar), so the
 macOS title bar, traffic-light buttons and rounded corners, which are part of the captured pixels, are the only
-frame. Consequences: moving and resizing come from input on the macOS frame: a press on the macOS title bar starts
-`xdg_toplevel.move`, a press on its edge `xdg_toplevel.resize`, and the traffic-light buttons act in the guest
-(close, minimize, zoom). Until input exists (M4 step 2) a window can't be moved from Linux.
+frame. Consequences: moving and resizing come from input on the macOS frame. A left press in the title bar (the band
+the buttons sit centred in) is held back: if the pointer moves 4 points first it becomes `xdg_toplevel.move`,
+otherwise it reaches the app as a click (toolbar buttons share that band). A press on the edge will start
+`xdg_toplevel.resize` (not done yet). The traffic-light buttons are handled by the bridge (below).
 
 While a window is being captured, macOS 26 puts a 66×20 window over its title bar (layer 0; Accessibility: an
 `AXDialog` titled "Window" holding one button whose AX title is `WindowSharingSessionButton`): the screen-sharing
@@ -63,10 +64,23 @@ its real title-bar buttons.
 **But the indicator is drawn into the title bar of every captured window** (a grey pill with a screen-and-person
 icon where the traffic-light buttons are; seen on all three TextEdit windows, 2026-12-06). It is drawn by
 WindowServer, not by our stream: `includeChildWindows = false` doesn't remove it, and there is no API for a capturing
-app to suppress it (it is the system's privacy indicator). Plan: the agent sends each window's close, minimize and
-zoom button frames (Accessibility `AXCloseButton`, `AXMinimizeButton`, `AXFullScreenButton`); the bridge draws the
-three buttons over that spot (colored when the Linux window has focus, grey otherwise, as macOS does) and turns a click
-on one into `AXPress` on the real button. Lands with input (M4 step 2).
+app to suppress it (it is the system's privacy indicator). Tried (2026-12-06), none avoids it with current API: a display filter that includes only the window
+(`SCContentFilter(display:including:)` + `sourceRect`) still gets the indicator; one-shot `SCScreenshotManager`
+captures don't trigger it but cost 38 ms each (~26 fps for one window, ~17 each for three), too slow next to a 60 fps
+stream with dirty rectangles; `CGWindowListCreateImage` avoids it too (WSM's guest agent uses it) but Apple
+obsoleted it in macOS 15, so not used. WSM's runtime captures the whole guest display from QEMU on the host instead,
+which ties the host side to the engine (not allowed here) and can't see covered windows.
+
+**So the bridge draws the buttons.** The agent sends each window's close, minimize and zoom button frames and enabled
+state (Accessibility subroles `AXCloseButton`, `AXMinimizeButton`, `AXFullScreenButton`; 16×16 points at x = 8, 31,
+54, y = 8 in TextEdit on macOS 26.7.3) and the indicator's rectangle (the indicator window whose rectangle covers
+all of that window's buttons; windows overlap, so "inside the frame" picks the wrong one). The bridge fills the
+indicator's rectangle with the title-bar colour sampled just right of it and draws the three discs in macOS's colours
+(grey when disabled). A click on one, released over the same button: close is `AXPress` on the real button (the app
+may ask to save; the Linux window goes when the macOS one does, and the Linux close request does the same); zoom is
+`AXZoomWindow` (macOS 26's green button means full screen, which would open a new Space in the guest); minimize
+minimizes the Linux window only (in the guest it would go to a Dock nobody sees). Not drawn yet: macOS's grey
+buttons for windows without focus, and the ×, − and + glyphs on hover.
 
 ## 2. Where windows live in the guest
 
