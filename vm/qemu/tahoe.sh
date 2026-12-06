@@ -19,7 +19,8 @@
 # deliberate differences:
 #   - no isa-applesmc: OpenCore's VirtualSMC.kext provides the SMC, so no OSK key is needed anywhere;
 #   - raw base disk with cache=none,aio=io_uring (ROADMAP.md, macOS 26 VM), qcow2 overlays for snapshots;
-#   - no sound device; QMP + VNC instead of a local window.
+#   - no sound device; QMP + VNC instead of a local window;
+#   - OpenCore image patched by opencore.sh (boots macOS without stopping in the picker).
 
 set -euo pipefail
 
@@ -48,7 +49,7 @@ boot() {
 	local disk=$1 disk_format=$2
 	shift 2
 	need "$OSX_KVM/OVMF_CODE_4M.fd" "run: git submodule update --init upstream/OSX-KVM"
-	need "$OSX_KVM/OpenCore/OpenCore.qcow2" "run: git submodule update --init upstream/OSX-KVM"
+	need "$VM_DIR/OpenCore.qcow2" "run: vm/qemu/opencore.sh"
 	need "$VARS" "run: tahoe.sh create"
 	need "$disk"
 	[[ -e $VM_DIR/qmp.sock ]] && die "$VM_DIR/qmp.sock exists: is the VM already running? (remove it if not)"
@@ -68,8 +69,8 @@ boot() {
 		-device usb-kbd,bus=xhci.0
 		-device usb-tablet,bus=xhci.0
 		-device ich9-ahci,id=sata
-		# OpenCore: snapshot=on keeps the upstream image unmodified.
-		-drive id=OpenCoreBoot,if=none,snapshot=on,format=qcow2,file="$OSX_KVM/OpenCore/OpenCore.qcow2"
+		# OpenCore: our patched copy (opencore.sh); snapshot=on keeps it unmodified.
+		-drive id=OpenCoreBoot,if=none,snapshot=on,format=qcow2,file="$VM_DIR/OpenCore.qcow2"
 		-device ide-hd,bus=sata.2,drive=OpenCoreBoot
 		-drive id=MacHDD,if=none,format="$disk_format",file="$disk",$disk_opts
 		-device ide-hd,bus=sata.4,drive=MacHDD

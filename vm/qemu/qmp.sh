@@ -56,12 +56,22 @@ char_keys() {
 	esac
 }
 
+# Presses the keys in order, then releases them in reverse. Uses input-send-event, not send-key: send-key returns at
+# once and replays the keys later with a hold time, so a following click (also input-send-event) overtook typed text.
 send_keys() {
-	local keys="" k
+	# Press and release go in separate commands with a short hold in between: when both arrive between two polls of
+	# the emulated USB keyboard, the guest can miss the key entirely (seen as dropped letters). send-key holds 100 ms.
+	local down="" up="" k i
 	for k in "$@"; do
-		keys+="${keys:+,}{\"type\":\"qcode\",\"data\":\"$k\"}"
+		down+="${down:+,}{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"$k\"}}}"
 	done
-	qmp "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[$keys]}}" >/dev/null
+	for ((i = $#; i >= 1; i--)); do
+		up+="${up:+,}{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"${!i}\"}}}"
+	done
+	qmp "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[$down]}}" >/dev/null
+	sleep 0.03
+	qmp "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[$up]}}" >/dev/null
+	sleep 0.03
 }
 
 case "${1:-}" in
