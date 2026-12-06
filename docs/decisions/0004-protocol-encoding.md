@@ -1,6 +1,6 @@
-# 0004 — D7: protocol encoding between guest agent and host bridge (draft)
+# 0004 — D7: protocol encoding between guest agent and host bridge
 
-Date: 2026-12-06. Status: **proposed** — options and a recommendation; the human chooses before M4 code starts.
+Date: 2026-12-06. Status: **decided** (2026-12-06): option C, hybrid.
 
 ## Context
 

@@ -1,6 +1,7 @@
-# 0003 — D6: window model for LSM v0 (draft)
+# 0003 — D6: window model for LSM v0
 
-Date: 2026-12-06. Status: **proposed** — options and recommendations; the human chooses before M4 code starts.
+Date: 2026-12-06. Status: **decided** (2026-12-06): the recommendations below, as written. Facts marked (verify) are
+checked by the first spike; a spike result that contradicts a choice reopens that choice here.
 
 ## Context
 
@@ -159,3 +160,19 @@ and agent share a secret (written into the VM at setup), checked in the handshak
 On TextEdit in the VM: list its windows with all three sources and print the joined roles; capture a covered window;
 read its menu bar through AX including the Format menu; open Save and record the sheet's AX/CG data. One afternoon,
 answers every **(verify)** above.
+
+## First spike: results (2026-12-06, macOS 26.7.3 guest, TextEdit; `guest/spike/window-probe.swift`)
+
+Run from the guest's Terminal after granting it Screen Recording and Accessibility. Choices stand; details refined:
+- **Join CG ↔ AX by owner PID + frame works**: every app window matched (TextEdit, Terminal), the sheet included.
+  CG titles go stale where AX's don't (Terminal's title), so titles come from AX.
+- **Layers seen:** normal windows and **sheets 0**, Dock 20, menu bar 24, Control Center items 25, open dropdown menu
+  **101**; Notification Center widgets on a large negative layer. So a sheet is recognized by AX role `AXSheet`
+  (child of its window in the AX tree), not by layer; menus by layer 101 (they have no AX window match).
+- **Covered windows can be captured:** a one-shot `SCScreenshotManager` capture of TextEdit's window while Terminal
+  fully covered it returned its complete content. A continuous `SCStream` of a covered window is still to check in M4
+  step 1. A command-line tool must create `NSApplication.shared` first, or ScreenCaptureKit asserts (`CGS_REQUIRE_INIT`).
+- **Menus via AX are complete without opening them:** TextEdit's full menu bar (263 items, submenus, shortcuts with
+  modifier masks) read with every menu closed. **Enabled states follow the active app**: with TextEdit inactive almost
+  every Format item reads disabled; active, Bold/Italic read enabled. Re-read menu state after a focus change.
+- **Still open:** HiDPI — the guest runs at scale 1.0 on the reims display; whether reims offers a 2× mode is unchecked.

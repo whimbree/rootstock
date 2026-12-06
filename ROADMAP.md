@@ -4,7 +4,7 @@ Current macOS apps running as ordinary windows on a Linux desktop, on an x86 PC.
 going, in what order, what "done" means for each step, and what we already know. `AGENTS.md` has the working rules.
 
 > **Status:** S0 (repository setup), M2 (macOS 26 VM under QEMU, with Metal via reims) and M3 (virtio survey; D1:
-> write no virtio drivers) done 2026-12-06. Current step: M4 (LSM v0), starting with D6 and D7. *(Update this line whenever a milestone starts or finishes.)*
+> write no virtio drivers) done 2026-12-06. Current step: M4 (LSM v0); D6 and D7 decided, window spike done. *(Update this line whenever a milestone starts or finishes.)*
 
 > Name note: "LSM" collides with the kernel's Linux Security Modules. Fine as a working name; rename before publishing.
 
@@ -384,8 +384,8 @@ Metal API → Metal plugin (xnulinux gpu/xnu-cpu-metal pattern; AdrenoMetal shim
 | D3 | Where does translated macOS lose time? | M7 | PAC / kernel+memory checks / app code / GPU / I/O |
 | D4 | Go for engine 3? | D3 (vs the pre-registered threshold) + Q2 + Q4 + Q5 risks | Go / no-go |
 | D5 | GPU strategy for engine 1 without QEMU | After M4 | Stay on QEMU+reims / port reims device / Q7 / no acceleration |
-| D6 | Window model (menus, roles/parents, focus, keyboard/IME, HiDPI) | Before M4 code | e.g. menu strip vs Accessibility-rebuilt menus |
-| D7 | Protocol encoding | Before M4 code | Hand-written spec / schema-generated |
+| D6 | Window model (menus, roles/parents, focus, keyboard/IME, HiDPI) | Before M4 code | e.g. menu strip vs Accessibility-rebuilt menus. **Decided:** AX-rebuilt menus, Ctrl→Cmd, raise before input (`0003`) |
+| D7 | Protocol encoding | Before M4 code | Hand-written spec / schema-generated. **Decided:** hand-written framing + pixels, protobuf control (`0004`) |
 
 Record every decision as a short file in `docs/decisions/NNNN-title.md` (context, options, choice, why).
 
