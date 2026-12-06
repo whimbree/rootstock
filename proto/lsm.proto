@@ -45,11 +45,11 @@ message WindowState {
   Rect frame = 5;         // in guest points
   int32 pid = 6;          // owning process
   string bundle_id = 7;   // owning app, e.g. com.apple.TextEdit
-  // The window's close / minimize / zoom buttons, in points relative to the window's top-left. The bridge draws
-  // them itself over `indicator` (docs/decisions/0003-window-model.md, "Decorations").
+  // The window's close / minimize / zoom buttons, in points relative to the window's top-left. They are in the
+  // pixels; the bridge uses their places to handle minimize and zoom on Linux (docs/decisions/0003-window-model.md,
+  // "Decorations").
   repeated TitleButton title_buttons = 8;
-  // Where macOS draws its screen-sharing indicator over the title bar, relative to the window; empty if none.
-  Rect indicator = 9;
+  reserved 9;  // was the screen-sharing indicator's rectangle, before whole-display capture
 }
 
 // Agent → bridge: the window is gone; no PIXELS for it follow.
@@ -115,8 +115,8 @@ message Focus {
   uint32 window = 1;
 }
 
-// Bridge → agent: the user clicked one of the bridge-drawn title-bar buttons (close, zoom). Minimize is handled on
-// Linux (minimizing in the guest would hide the window in a Dock nobody sees).
+// Bridge → agent: press a title-bar button for the user (close, zoom). Minimize is handled on Linux (minimizing in
+// the guest would hide the window in a Dock nobody sees).
 message PressTitleButton {
   uint32 window = 1;
   TitleButton.Kind kind = 2;

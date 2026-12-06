@@ -21,7 +21,6 @@ fn window_state() -> pb::WindowState {
         pid: 820,
         bundle_id: "com.apple.TextEdit".into(),
         title_buttons: vec![],
-        indicator: None,
     }
 }
 

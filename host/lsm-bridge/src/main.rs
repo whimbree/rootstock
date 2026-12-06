@@ -112,9 +112,8 @@ struct GuestWindow {
     image: Vec<u8>,
     damage: Vec<(i32, i32, i32, i32)>,
     configured: bool,
-    /// Close / minimize / zoom, points relative to the window; the bridge draws them over `indicator`.
+    /// Close / minimize / zoom, points relative to the window: the bridge handles clicks on them (minimize on Linux).
     buttons: Vec<pb::TitleButton>,
-    indicator: Option<pb::Rect>,
 }
 
 impl GuestWindow {
@@ -217,6 +216,8 @@ struct State {
     /// stuck in the guest.
     keys_down: HashMap<u32, u16>,
     caps_lock: bool,
+    /// Sheets seen (logged once; they have no Linux window).
+    sheets: std::collections::HashSet<u32>,
 }
 
 impl State {
@@ -225,6 +226,7 @@ impl State {
             Message::Control(pb::Control { msg: Some(control::Msg::WindowState(w)) }) => self.window_state(qh, w),
             Message::Control(pb::Control { msg: Some(control::Msg::WindowClosed(c)) }) => {
                 self.windows.remove(&c.id);
+                self.sheets.remove(&c.id);
                 eprintln!("window {} closed", c.id);
             }
             // spec.md, "Control messages": cases this side doesn't know are skipped.
@@ -248,22 +250,17 @@ impl State {
     fn window_state(&mut self, qh: &QueueHandle<Self>, w: pb::WindowState) {
         // A sheet is part of its parent's pixels (the agent doesn't stream it), so it gets no Linux window.
         if w.role == pb::Role::Sheet as i32 {
-            eprintln!("window {}: sheet of window {}, shown inside it", w.id, w.parent);
+            if self.sheets.insert(w.id) {
+                eprintln!("window {}: sheet of window {}, shown inside it", w.id, w.parent);
+            }
             return;
         }
         let title = if w.title.is_empty() { w.bundle_id.clone() } else { w.title.clone() };
         if let Some(gw) = self.windows.get_mut(&w.id) {
             gw.window.set_title(title);
-            if (&gw.buttons, &gw.indicator) != (&w.title_buttons, &w.indicator) {
-                eprintln!("window {}: buttons {:?}, indicator {:?}", w.id, w.title_buttons, w.indicator);
-                gw.buttons = w.title_buttons;
-                gw.indicator = w.indicator;
-                gw.damage.push((0, 0, gw.width as i32, gw.height as i32));
-                self.draw(w.id);
-            }
+            gw.buttons = w.title_buttons;
             return;
         }
-        eprintln!("window {}: buttons {:?}, indicator {:?}", w.id, w.title_buttons, w.indicator);
         eprintln!("window {} ({}): \"{}\"", w.id, w.bundle_id, w.title);
         let surface = self.compositor.create_surface(qh);
         // No Linux title bar: the captured pixels already carry the macOS one (docs/decisions/0003-window-model.md,
@@ -288,7 +285,6 @@ impl State {
                 damage: vec![],
                 configured: false,
                 buttons: w.title_buttons,
-                indicator: w.indicator,
             },
         );
     }
@@ -332,9 +328,6 @@ impl State {
             .expect("shared-memory buffer for a window");
         // SlotPool rounds slots up (to 64 bytes here), so the canvas can be longer than the image.
         canvas[..gw.image.len()].copy_from_slice(&gw.image);
-        if let Some(r) = draw_title_buttons(gw, canvas) {
-            gw.damage.push(r);
-        }
         let surface = gw.window.wl_surface();
         surface.set_buffer_scale(gw.scale);
         for (x, y, dw, dh) in gw.damage.drain(..) {
@@ -343,61 +336,6 @@ impl State {
         buffer.attach_to(surface).expect("attach buffer");
         surface.commit();
     }
-}
-
-/// Paints the title-bar buttons over macOS's screen-sharing indicator, which covers them in every captured window
-/// (docs/decisions/0003-window-model.md, "Decorations"): the indicator's rectangle is filled with the title bar's
-/// colour just right of it, then each button is drawn as a disc in macOS's colours. Returns the area painted, in
-/// buffer pixels.
-fn draw_title_buttons(gw: &GuestWindow, canvas: &mut [u8]) -> Option<(i32, i32, i32, i32)> {
-    let ind = gw.indicator?;
-    let s = gw.scale;
-    let (w, h) = (gw.width as i32, gw.height as i32);
-    let px = |x: i32, y: i32| ((y * w + x) * 4) as usize;
-    let (x0, y0) = ((ind.x * s).max(0), (ind.y * s).max(0));
-    let (x1, y1) = (((ind.x + ind.width as i32) * s).min(w), ((ind.y + ind.height as i32) * s).min(h));
-    if x0 >= x1 || y0 >= y1 {
-        return None;
-    }
-    let sample = px((x1 + 2 * s).min(w - 1), (y0 + y1) / 2);
-    let bg: [u8; 4] = canvas[sample..sample + 4].try_into().unwrap();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            canvas[px(x, y)..px(x, y) + 4].copy_from_slice(&bg);
-        }
-    }
-    for b in &gw.buttons {
-        let Some(r) = b.rect else { continue };
-        // BGRA. macOS's colours for close, minimize, zoom; grey when disabled.
-        let colour: [u8; 4] = match (b.enabled, pb::title_button::Kind::try_from(b.kind)) {
-            (false, _) => [0xC8, 0xC8, 0xC8, 0xFF],
-            (true, Ok(pb::title_button::Kind::Close)) => [0x57, 0x5F, 0xFF, 0xFF],
-            (true, Ok(pb::title_button::Kind::Minimize)) => [0x2E, 0xBC, 0xFE, 0xFF],
-            (true, Ok(pb::title_button::Kind::Zoom)) => [0x40, 0xC8, 0x28, 0xFF],
-            _ => continue,
-        };
-        let s = f64::from(s);
-        let cx = (f64::from(r.x) + f64::from(r.width) / 2.0) * s;
-        let cy = (f64::from(r.y) + f64::from(r.height) / 2.0) * s;
-        let radius = f64::from(r.width.min(r.height)) * s / 2.0 - 1.0;
-        for y in (cy - radius).floor() as i32..=(cy + radius).ceil() as i32 {
-            for x in (cx - radius).floor() as i32..=(cx + radius).ceil() as i32 {
-                if x < 0 || y < 0 || x >= w || y >= h {
-                    continue;
-                }
-                // Coverage of the pixel's centre, with one pixel of antialiasing at the edge.
-                let d = (f64::from(x) + 0.5 - cx).hypot(f64::from(y) + 0.5 - cy);
-                let a = (radius + 0.5 - d).clamp(0.0, 1.0);
-                if a > 0.0 {
-                    let p = px(x, y);
-                    for c in 0..3 {
-                        canvas[p + c] = (f64::from(colour[c]) * a + f64::from(canvas[p + c]) * (1.0 - a)).round() as u8;
-                    }
-                }
-            }
-        }
-    }
-    Some((x0, y0, x1 - x0, y1 - y0))
 }
 
 impl State {
@@ -521,6 +459,7 @@ impl PointerHandler for State {
                         if (at.0 - p.x).hypot(at.1 - p.y) >= MOVE_THRESHOLD {
                             let p = self.pending_press.take().unwrap();
                             if let (Some(gw), Some(seat)) = (self.windows.get(&p.window), &self.seat) {
+                                eprintln!("window {}: title-bar drag, asking the compositor to move it (serial {})", p.window, p.serial);
                                 gw.window.move_(seat, p.serial);
                             }
                         }
@@ -741,6 +680,7 @@ fn main() -> Result<()> {
         pressed_button: None,
         keys_down: HashMap::new(),
         caps_lock: false,
+        sheets: Default::default(),
     };
     while state.ended.is_none() {
         event_loop.dispatch(Duration::from_millis(100), &mut state)?;

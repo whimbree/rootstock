@@ -163,8 +163,9 @@ Each milestone lists **Done when**, what it **builds on** and what it **feeds**.
 Architecture (do not compromise):
 - **Guest agent is a universal binary** (x86_64 + arm64), Swift or Objective-C. The arm64 slice can be built in the
   macOS 26 VM but **is not "working" until it has run** under M1/Q1.
-- **Capture and input happen inside the guest:** ScreenCaptureKit per-window capture (`SCStream` with a single-window
-  `SCContentFilter`; use `SCStreamFrameInfo` dirty rectangles — full 1080p60 BGRA is ~500 MB/s), `CGEvent` injection,
+- **Capture and input happen inside the guest:** ScreenCaptureKit capture of the whole guest display, cut into windows
+  (a single-window `SCStream` makes macOS 26 draw its sharing indicator over the window's buttons; covered parts come
+  from one-shot window snapshots; use `SCStreamFrameInfo` dirty rectangles — full 1080p60 BGRA is ~500 MB/s), `CGEvent` injection,
   `NSWorkspace`/`open` to launch apps, `NSPasteboard` (`changeCount` polling) for clipboard.
 - **Protocol (`proto/`): a written spec plus golden byte fixtures** that both the Swift side and the Rust side test
   against (D7: hand-written vs schema-generated encoding). Versioned, length-prefixed, carried over TCP now and vsock

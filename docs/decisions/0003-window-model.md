@@ -56,31 +56,26 @@ the buttons sit centred in) is held back: if the pointer moves 4 points first it
 otherwise it reaches the app as a click (toolbar buttons share that band). A press on the edge will start
 `xdg_toplevel.resize` (not done yet). The traffic-light buttons are handled by the bridge (below).
 
-While a window is being captured, macOS 26 puts a 66×20 window over its title bar (layer 0; Accessibility: an
-`AXDialog` titled "Window" holding one button whose AX title is `WindowSharingSessionButton`): the screen-sharing
-indicator. The agent recognizes it by that title and doesn't stream it; the document window's own capture holds
-its real title-bar buttons.
+While a window is being captured on its own, macOS 26 puts a 66×20 window over its title bar (layer 0;
+Accessibility: an `AXDialog` titled "Window" holding one button whose AX title is `WindowSharingSessionButton`): the
+screen-sharing indicator, a grey pill drawn over the traffic-light buttons, in the capture too. It is WindowServer's
+privacy indicator; no API lets a capturing app suppress it. Tried (2026-12-06): `includeChildWindows = false` and a
+display filter that includes only the window (`SCContentFilter(display:including:)` + `sourceRect`) still get it.
+`CGWindowListCreateImage` (what WSM's guest agent uses) avoids it but Apple obsoleted it in macOS 15, so it is not
+used. A first fix, the bridge painting the buttons over the pill from Accessibility's button frames, worked but lagged
+behind every window change (the indicator's place came from a 500 ms poll) and the human rejected it.
 
-**But the indicator is drawn into the title bar of every captured window** (a grey pill with a screen-and-person
-icon where the traffic-light buttons are; seen on all three TextEdit windows, 2026-12-06). It is drawn by
-WindowServer, not by our stream: `includeChildWindows = false` doesn't remove it, and there is no API for a capturing
-app to suppress it (it is the system's privacy indicator). Tried (2026-12-06), none avoids it with current API: a display filter that includes only the window
-(`SCContentFilter(display:including:)` + `sourceRect`) still gets the indicator; one-shot `SCScreenshotManager`
-captures don't trigger it but cost 38 ms each (~26 fps for one window, ~17 each for three), too slow next to a 60 fps
-stream with dirty rectangles; `CGWindowListCreateImage` avoids it too (WSM's guest agent uses it) but Apple
-obsoleted it in macOS 15, so not used. WSM's runtime captures the whole guest display from QEMU on the host instead,
-which ties the host side to the engine (not allowed here) and can't see covered windows.
+**What avoids it: capturing the whole display** (section 7). A stream of the display adds no indicator windows and
+draws no pill, and one-shot `SCScreenshotManager` snapshots of a single window don't either, even while the display
+stream runs (both measured 2026-12-06). So the title bar in the pixels is macOS's own, hover glyphs and the grey
+buttons of windows without focus included.
 
-**So the bridge draws the buttons.** The agent sends each window's close, minimize and zoom button frames and enabled
-state (Accessibility subroles `AXCloseButton`, `AXMinimizeButton`, `AXFullScreenButton`; 16×16 points at x = 8, 31,
-54, y = 8 in TextEdit on macOS 26.7.3) and the indicator's rectangle (the indicator window whose rectangle covers
-all of that window's buttons; windows overlap, so "inside the frame" picks the wrong one). The bridge fills the
-indicator's rectangle with the title-bar colour sampled just right of it and draws the three discs in macOS's colours
-(grey when disabled). A click on one, released over the same button: close is `AXPress` on the real button (the app
-may ask to save; the Linux window goes when the macOS one does, and the Linux close request does the same); zoom is
-`AXZoomWindow` (macOS 26's green button means full screen, which would open a new Space in the guest); minimize
-minimizes the Linux window only (in the guest it would go to a Dock nobody sees). Not drawn yet: macOS's grey
-buttons for windows without focus, and the ×, − and + glyphs on hover.
+The agent still sends each window's button frames (Accessibility subroles `AXCloseButton`, `AXMinimizeButton`,
+`AXFullScreenButton`; 16×16 points at x = 8, 31, 54, y = 8 in TextEdit on macOS 26.7.3), for the bridge to handle
+clicks on them, released over the same button: close is `AXPress` on the real button (the app may ask to save; the
+Linux window goes when the macOS one does, and the Linux close request does the same); zoom is `AXZoomWindow` (macOS
+26's green button means full screen, which would open a new Space in the guest); minimize minimizes the Linux window
+only (in the guest it would go to a Dock nobody sees).
 
 ## 2. Where windows live in the guest
 
@@ -97,6 +92,15 @@ guest hit whatever is topmost there.**
 **Recommendation: A.** Simple, keeps apps' own geometry; one raise per focus change is cheap. Whether ScreenCaptureKit
 keeps delivering frames for covered windows is **(verify)** in the first spike; if it doesn't, B becomes necessary for
 background windows.
+
+**Changed 2026-12-06: A and B together**, because pixels now come from a capture of the whole display (section 7),
+which only shows what is on top. The agent keeps raising before input (A), and also moves the app's windows apart in
+the guest (B, without resizing): a window that overlaps another of the app's windows or sticks out of the usable area
+(below the menu bar, beside the Dock) is moved, through `AXPosition`, to the first free spot. macOS allows any x but
+keeps windows below the menu bar (y ≥ 30) and about 120 points on screen at the bottom (measured). A window the app
+moves back is placed again, at most three times per size, so the agent never fights an app. Where nothing is free, the
+covered parts update from snapshots (section 7). reims's `resolution` property and its four displays can give the
+guest more room later.
 
 Resizing: a Linux-side resize (`xdg_toplevel.configure`) becomes a guest `AXSize` set; the app may refuse or snap, so
 the guest's size wins and the bridge shows what it gets.
@@ -166,8 +170,20 @@ looks right on the host; A is a decent stopgap if AX menus turn out to be unreli
 
 ## 7. Pixels
 
-- One `SCStream` per visible window with a single-window `SCContentFilter`; send only dirty rectangles
-  (`SCStreamFrameInfo.dirtyRects`), at most at the host output's refresh rate.
+- **Changed 2026-12-06:** one `SCStream` of the whole guest display, not one per window (a single-window stream makes
+  macOS draw its sharing indicator over the window's buttons; see "Decorations"). The agent cuts each window out of
+  the display frames by its frame from the window stack (`CGWindowListCopyWindowInfo`, read every 100 ms; 0.3 ms per
+  call), and sends only the dirty rectangles (`SCStreamFrameInfo.dirtyRects`) that fall on a visible part of it.
+- **Covered parts:** the parts of a window that other windows cover (or that are off the display) come from one-shot
+  `SCScreenshotManager` snapshots of that window alone: 34–55 ms each (median 38) in the macOS 26 VM, one every 200 ms
+  across the covered windows, oldest first. Only 32-pixel tiles that changed are sent, so an idle covered window sends
+  nothing. A window being used is raised, so it is never covered; a covered window that animates updates a few times
+  a second.
+- **Not counted as covering:** whole-display overlay windows (the Dock's and Notification Center's, layers 20 and 21),
+  which are transparent where they show nothing; a notification banner can show through a window while it is up.
+  A sheet doesn't cover its parent (it is drawn as part of it).
+- **Corners:** the display shows what is behind a window's rounded corners, so each window's first snapshot gives the
+  shape of its corners (alpha of the 32-point corner squares), applied to the display pixels there.
 - v0 transport: compressed dirty rectangles over vsock (LZ4 or zstd level 1). Full 1080p60 BGRA is about 500 MB/s; a
   typing or scrolling workload is a small fraction. Shared memory between guest and host is the later step (macOS has
   no ivshmem driver; reims's own path would be the GPU route) and gets its own decision if vsock is too slow.
@@ -183,13 +199,13 @@ and agent share a secret (written into the VM at setup), checked in the handshak
 |---|---|
 | window list | ScreenCaptureKit + CG window list + Accessibility, joined by window ID |
 | roles | toplevel / dialog / sheet / utility / menu / tooltip / ignored, each with a parent |
-| guest layout | leave positions alone, raise before input (verify capture of covered windows) |
+| guest layout | raise before input, and move the app's windows apart in the guest (changed 2026-12-06) |
 | menus | rebuild from Accessibility, show via DBusMenu (Plasma) or a header menu button; fall back to the real dropdown |
 | focus | Linux focus drives the guest; guest-initiated focus via `xdg_activation_v1` when the user caused it |
 | keys | physical keys + host layout in the guest; Ctrl→Cmd by default, physical per app |
 | IME | guest IME for v0 |
 | HiDPI | guest at 2×, scaled by `wp_viewporter`/`wp_fractional_scale_v1` |
-| pixels | per-window SCStream, dirty rectangles, compressed over vsock |
+| pixels | one display SCStream cut into windows, snapshots for covered parts, dirty rectangles, compressed over vsock (changed 2026-12-06) |
 
 ## First spike (before committing to this)
 

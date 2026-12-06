@@ -2,7 +2,8 @@
 //
 // Window roles and parents from the Accessibility API (docs/decisions/0003-window-model.md, section 1). AX windows
 // don't carry the CG window number publicly, so they are joined by owner PID + frame, which matched every window in
-// the window-model spike (same decision, "First spike: results").
+// the window-model spike (same decision, "First spike: results"). A window is joined once, when it appears; after that
+// its element is kept, because while a window moves or zooms its AX and CG frames disagree for a moment.
 
 import ApplicationServices
 import Foundation
@@ -22,9 +23,6 @@ struct AXWindowInfo {
 	/// The frame of the window a sheet hangs from.
 	let parentFrame: CGRect?
 	let title: String
-	/// macOS 26 puts a small window holding one button (AX title "WindowSharingSessionButton") over the title bar of
-	/// every window being captured: our own capture makes it. AX lists it as an AXDialog titled "Window".
-	let isSharingIndicator: Bool
 	/// Close / minimize / zoom (macOS 26: the "full screen" button), from the window's AX children.
 	let titleButtons: [AXTitleButton]
 }
@@ -64,26 +62,12 @@ func axWindows(pid: pid_t) -> [AXWindowInfo] {
 	for w in (attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
 		guard let f = frame(w) else { continue }
 		let children = (attribute(w, kAXChildrenAttribute) as? [AXUIElement]) ?? []
-		let indicator = children.count == 1
-			&& (attribute(children[0], kAXTitleAttribute) as? String) == "WindowSharingSessionButton"
-		let buttons = children.compactMap { c -> AXTitleButton? in
-			let kind: Lsm_V0_TitleButton.Kind
-			switch attribute(c, kAXSubroleAttribute) as? String {
-			case kAXCloseButtonSubrole: kind = .close
-			case kAXMinimizeButtonSubrole: kind = .minimize
-			case kAXFullScreenButtonSubrole, kAXZoomButtonSubrole: kind = .zoom
-			default: return nil
-			}
-			guard let bf = frame(c) else { return nil }
-			return AXTitleButton(kind: kind, frame: bf, enabled: (attribute(c, kAXEnabledAttribute) as? Bool) ?? false, element: c)
-		}
 		out.append(AXWindowInfo(element: w, frame: f, role: role(w), parentFrame: nil,
-			title: attribute(w, kAXTitleAttribute) as? String ?? "", isSharingIndicator: indicator, titleButtons: buttons))
+			title: attribute(w, kAXTitleAttribute) as? String ?? "", titleButtons: titleButtons(children)))
 		for c in children
 		where (attribute(c, kAXRoleAttribute) as? String) == kAXSheetRole {
 			guard let cf = frame(c) else { continue }
-			out.append(AXWindowInfo(element: c, frame: cf, role: .sheet, parentFrame: f, title: "", isSharingIndicator: false,
-				titleButtons: []))
+			out.append(AXWindowInfo(element: c, frame: cf, role: .sheet, parentFrame: f, title: "", titleButtons: []))
 		}
 	}
 	return out
@@ -93,4 +77,26 @@ func axWindows(pid: pid_t) -> [AXWindowInfo] {
 func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
 	abs(a.minX - b.minX) <= 2 && abs(a.minY - b.minY) <= 2 && abs(a.width - b.width) <= 2
 		&& abs(a.height - b.height) <= 2
+}
+
+private func titleButtons(_ children: [AXUIElement]) -> [AXTitleButton] {
+	children.compactMap { c -> AXTitleButton? in
+		let kind: Lsm_V0_TitleButton.Kind
+		switch attribute(c, kAXSubroleAttribute) as? String {
+		case kAXCloseButtonSubrole: kind = .close
+		case kAXMinimizeButtonSubrole: kind = .minimize
+		case kAXFullScreenButtonSubrole, kAXZoomButtonSubrole: kind = .zoom
+		default: return nil
+		}
+		guard let bf = frame(c) else { return nil }
+		return AXTitleButton(kind: kind, frame: bf, enabled: (attribute(c, kAXEnabledAttribute) as? Bool) ?? false, element: c)
+	}
+}
+
+/// A known window's current title and title-bar buttons, read from its element; nil if the element is gone.
+func axDetails(_ w: AXUIElement) -> (title: String, buttons: [AXTitleButton])? {
+	var v: AnyObject?
+	guard AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &v) != .invalidUIElement else { return nil }
+	let children = (attribute(w, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+	return ((v as? String) ?? "", titleButtons(children))
 }

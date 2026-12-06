@@ -1,12 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// One connected bridge: tracks the chosen app's windows and streams them (docs/decisions/0003-window-model.md).
-// Window bookkeeping runs on the main queue; frames are written by one serial send queue.
+// One connected bridge: tracks the chosen app's windows, captures them (DisplayCapture) and injects the bridge's
+// input (Injector) (docs/decisions/0003-window-model.md). Window bookkeeping runs on the main queue; frames are
+// written by one serial send queue.
+//
+// Three timers on the main queue:
+// - every 500 ms, ScreenCaptureKit's window list: windows appear and close, titles and buttons are refreshed, new
+//   windows are placed;
+// - every 100 ms, the window stack (CGWindowListCopyWindowInfo, 0.3 ms): frames and which parts are covered;
+// - every 200 ms, one snapshot of a covered or new window (about 38 ms each in the macOS 26 VM), so covered windows
+//   still update, a few times a second.
 
+import AppKit
 import Darwin
 import Foundation
 import LSMProto
 import ScreenCaptureKit
+
+/// A streamed window (main queue).
+private struct Tracked {
+	var ax: AXUIElement
+	var role: Lsm_V0_Role
+	var parent: CGWindowID
+	var pid: pid_t
+	var title: String
+	var buttons: [AXTitleButton]
+	/// Global points, from the window stack.
+	var frame: CGRect
+	var sc: SCWindow
+	/// Where placement last put the window, for which size, and how many tries that size has had: a window the app
+	/// moves back onto another is placed again, up to `maxPlacements` times per size, so the agent never fights the app.
+	var placedAt: CGPoint?
+	var placedFor: CGSize?
+	var placements = 0
+	/// System uptime of the last snapshot; 0 = none yet (a new window gets one first, for its corner shape).
+	var snapshotAt: TimeInterval = 0
+	/// Some of it isn't on the display.
+	var covered = false
+}
 
 // @unchecked: shared state is behind endLock or confined to the main queue / send queue, as marked.
 final class Session: @unchecked Sendable {
@@ -18,13 +49,15 @@ final class Session: @unchecked Sendable {
 	private let onEnd: () -> Void
 
 	// Main queue only.
-	private var timer: DispatchSourceTimer?
-	private var streams: [CGWindowID: WindowStream] = [:]
+	private var timers: [DispatchSourceTimer] = []
+	private var capture: DisplayCapture?
+	/// The captured display, global points.
+	private var display = CGRect.zero
+	private var tracked: [CGWindowID: Tracked] = [:]
 	private var states: [CGWindowID: Lsm_V0_WindowState] = [:]
 	/// Windows skipped because Accessibility doesn't list them (logged once each).
 	private var skipped: Set<CGWindowID> = []
-	/// What input needs per window: its AX element and buttons, its frame, its process.
-	private var info: [CGWindowID: (ax: AXWindowInfo, frame: CGRect, pid: pid_t)] = [:]
+	private var snapshotting = false
 	private let injector = Injector()
 
 	init(fd: Int32, bundleID: String, onEnd: @escaping () -> Void) {
@@ -44,6 +77,7 @@ final class Session: @unchecked Sendable {
 		let bytes: [UInt8]
 		do { bytes = try m.encoded() } catch {
 			end("encoding a frame: \(error)")
+			done?()
 			return
 		}
 		sendQueue.async {
@@ -53,7 +87,7 @@ final class Session: @unchecked Sendable {
 		}
 	}
 
-	/// Ends the session once: stops every stream, closes the socket (after queued writes), calls onEnd.
+	/// Ends the session once: stops the capture, closes the socket (after queued writes), calls onEnd.
 	func end(_ reason: String) {
 		endLock.lock()
 		if ended {
@@ -65,75 +99,15 @@ final class Session: @unchecked Sendable {
 		log("session ended: \(reason)")
 		shutdown(fd, SHUT_RDWR)  // wakes the reader thread
 		DispatchQueue.main.async {
-			self.timer?.cancel()
-			self.streams.values.forEach { $0.stop() }
-			self.streams = [:]
+			self.timers.forEach { $0.cancel() }
+			self.capture?.stop()
+			self.capture = nil
 			self.sendQueue.async { Darwin.close(self.fd) }
 			self.onEnd()
 		}
 	}
 
 	func start() {
-		let t = DispatchSource.makeTimerSource(queue: .main)
-		t.schedule(deadline: .now(), repeating: .milliseconds(500))
-		t.setEventHandler { [weak self] in self?.refresh() }
-		t.resume()
-		timer = t
-	}
-
-	/// A window's capture failed: say so and treat the window as closed (it usually is: it vanished between listing
-	/// and capture).
-	func streamFailed(_ id: CGWindowID, _ what: String) {
-		log("window \(id): \(what)")
-		DispatchQueue.main.async { self.close(id) }
-	}
-
-	private func close(_ id: CGWindowID) {
-		guard states.removeValue(forKey: id) != nil else { return }
-		info[id] = nil
-		injector.windowClosed(id)
-		streams.removeValue(forKey: id)?.stop()
-		send(.control(.with { $0.windowClosed = .with { $0.id = id } }))
-	}
-
-	fileprivate func windowInfo(_ id: CGWindowID) -> (ax: AXWindowInfo, frame: CGRect, pid: pid_t)? {
-		guard let i = info[id] else {
-			log("input for window \(id), which isn't streamed (closed meanwhile?): ignored")
-			return nil
-		}
-		return i
-	}
-
-	fileprivate func raise(_ id: CGWindowID, _ i: (ax: AXWindowInfo, frame: CGRect, pid: pid_t), force: Bool) {
-		injector.raise(id, element: i.ax.element, pid: i.pid, force: force)
-	}
-
-	fileprivate func pointer(_ p: Lsm_V0_PointerInput) {
-		guard let i = windowInfo(p.window) else { return }
-		// Section 2 of the window-model decision: raise before a click, so it hits this window in the guest.
-		if p.kind == .press { raise(p.window, i, force: false) }
-		injector.pointer(p, origin: i.frame.origin)
-	}
-
-	fileprivate func injectorKey(_ k: Lsm_V0_KeyInput) {
-		guard windowInfo(k.window) != nil else { return }
-		injector.key(k)
-	}
-
-	/// Close: AXPress on the real button. Zoom: AXZoomWindow (macOS 26's green button means full screen, which would
-	/// make a new Space in the guest; zoom fills the guest display instead).
-	fileprivate func pressTitleButton(_ b: Lsm_V0_PressTitleButton) {
-		guard let i = windowInfo(b.window) else { return }
-		guard let button = i.ax.titleButtons.first(where: { $0.kind == b.kind }) else {
-			log("window \(b.window) has no \(b.kind) button")
-			return
-		}
-		let action = b.kind == .zoom ? "AXZoomWindow" : kAXPressAction
-		let r = AXUIElementPerformAction(button.element, action as CFString)
-		if r != .success { log("window \(b.window): \(action) on \(b.kind) failed: AXError \(r.rawValue)") }
-	}
-
-	private func refresh() {
 		SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
 			DispatchQueue.main.async {
 				guard !self.isEnded else { return }
@@ -141,92 +115,317 @@ final class Session: @unchecked Sendable {
 					self.end("SCShareableContent: \(error?.localizedDescription ?? "no content") (Screen Recording granted?)")
 					return
 				}
+				let main = CGMainDisplayID()
+				guard let d = content.displays.first(where: { $0.displayID == main }) else {
+					self.end("the main display (\(main)) isn't in ScreenCaptureKit's list")
+					return
+				}
+				self.display = d.frame
+				let c = DisplayCapture(display: d, session: self)
+				self.capture = c
+				c.start()
+				log("capturing display \(main): \(Int(d.frame.width))x\(Int(d.frame.height)) points at \(c.scale)x")
+				self.every(500) { $0.refresh() }
+				self.every(100) { $0.geometry() }
+				self.every(200) { $0.snapshot() }
 				self.update(content.windows)
 			}
 		}
 	}
 
+	private func every(_ ms: Int, _ f: @escaping (Session) -> Void) {
+		let t = DispatchSource.makeTimerSource(queue: .main)
+		t.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms))
+		t.setEventHandler { [weak self] in
+			guard let self, !self.isEnded else { return }
+			f(self)
+		}
+		t.resume()
+		timers.append(t)
+	}
+
+	private func close(_ id: CGWindowID) {
+		tracked[id] = nil
+		injector.windowClosed(id)
+		guard states.removeValue(forKey: id) != nil else { return }
+		send(.control(.with { $0.windowClosed = .with { $0.id = id } }))
+	}
+
+	private func refresh() {
+		SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
+			DispatchQueue.main.async {
+				guard !self.isEnded else { return }
+				guard let content else {
+					self.end("SCShareableContent: \(error?.localizedDescription ?? "no content")")
+					return
+				}
+				self.update(content.windows)
+			}
+		}
+	}
+
+	/// The app's windows from ScreenCaptureKit's list: normal-level windows that Accessibility lists as windows or
+	/// sheets. A window closes only when this list stops showing it.
 	private func update(_ all: [SCWindow]) {
-		// Normal-level windows of one app that Accessibility lists as windows or sheets, minus the screen-sharing
-		// indicators our capture adds (AXWindowInfo.isSharingIndicator).
 		let candidates = all.filter {
 			$0.owningApplication?.bundleIdentifier == bundleID && $0.windowLayer == 0 && $0.frame.width >= 1
 				&& $0.frame.height >= 1
 		}
+		let present = Set(candidates.map(\.windowID))
+		for id in tracked.keys where !present.contains(id) { close(id) }
+
 		var axByPid: [pid_t: [AXWindowInfo]] = [:]
-		var windows: [(SCWindow, AXWindowInfo)] = []
-		var indicators: [CGRect] = []
 		for w in candidates {
+			if var t = tracked[w.windowID] {
+				t.sc = w
+				if let d = axDetails(t.ax) {
+					// AX titles stay current; CG/SCK titles can lag (window-model decision, spike results).
+					t.title = d.title.isEmpty ? (w.title ?? "") : d.title
+					t.buttons = d.buttons
+				}
+				tracked[w.windowID] = t
+				continue
+			}
 			let pid = w.owningApplication?.processID ?? 0
 			let axs = axByPid[pid] ?? axWindows(pid: pid)
 			axByPid[pid] = axs
-			if let ax = axs.first(where: { sameFrame($0.frame, w.frame) }), ax.isSharingIndicator {
-				indicators.append(w.frame)
-				if skipped.insert(w.windowID).inserted { log("window \(w.windowID): skipped, screen-sharing indicator") }
-			} else if let ax = axs.first(where: { sameFrame($0.frame, w.frame) }) {
-				windows.append((w, ax))
-				skipped.remove(w.windowID)
-			} else if skipped.insert(w.windowID).inserted {
-				log("window \(w.windowID): skipped, no Accessibility window at \(w.frame) (\"\(w.title ?? "")\")")
+			guard let ax = axs.first(where: { sameFrame($0.frame, w.frame) }) else {
+				if skipped.insert(w.windowID).inserted {
+					log("window \(w.windowID): skipped, no Accessibility window at \(w.frame) (\"\(w.title ?? "")\")")
+				}
+				continue
 			}
-		}
-		let seen = Set(windows.map(\.0.windowID))
-		for id in Set(streams.keys).union(states.keys) where !seen.contains(id) { close(id) }
-		for (w, ax) in windows {
-			if ax.role == .unspecified, !skipped.contains(w.windowID), states[w.windowID] == nil {
+			skipped.remove(w.windowID)
+			if ax.role == .unspecified {
 				log("window \(w.windowID): Accessibility subrole not in the role table; shown as a toplevel")
 			}
-			let parent = ax.parentFrame.flatMap { pf in windows.first { sameFrame($0.0.frame, pf) }?.0.windowID } ?? 0
-			let state = Lsm_V0_WindowState.with {
-				$0.id = w.windowID
-				$0.role = ax.role == .unspecified ? .toplevel : ax.role
-				$0.parent = parent
-				// AX titles stay current; CG/SCK titles can lag (same decision, spike results).
-				$0.title = ax.title.isEmpty ? (w.title ?? "") : ax.title
-				$0.frame = .with {
-					$0.x = Int32(w.frame.minX)
-					$0.y = Int32(w.frame.minY)
-					$0.width = UInt32(w.frame.width)
-					$0.height = UInt32(w.frame.height)
+			let parent = ax.parentFrame.flatMap { pf in candidates.first { sameFrame($0.frame, pf) }?.windowID } ?? 0
+			let t = Tracked(ax: ax.element, role: ax.role == .unspecified ? .toplevel : ax.role, parent: parent, pid: pid,
+				title: ax.title.isEmpty ? (w.title ?? "") : ax.title, buttons: ax.titleButtons, frame: w.frame, sc: w)
+			tracked[w.windowID] = t
+			log("window \(w.windowID): \(t.role) \"\(t.title)\" \(Int(w.frame.width))x\(Int(w.frame.height))"
+				+ (parent == 0 ? "" : " parent \(parent)"))
+		}
+		place()
+		geometry()
+	}
+
+	/// Moves windows apart in the guest, so the display shows each one whole: where a window sits in the guest
+	/// doesn't matter on Linux. A window is moved when it overlaps another of the app's windows or sticks out of the
+	/// usable area (below the menu bar, beside the Dock), once per size; where nothing is free it stays and its
+	/// covered parts come from snapshots.
+	private func place() {
+		guard let screen = NSScreen.screens.first(where: {
+			($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
+		}) else { return }
+		// AppKit's frames have their origin bottom-left of the main display; CG's top-left.
+		let vf = screen.visibleFrame, h = screen.frame.height
+		let usable = CGRect(x: vf.minX, y: h - vf.maxY, width: vf.width, height: vf.height)
+		let maxPlacements = 3
+		for id in tracked.keys.sorted() {
+			guard var t = tracked[id], t.role != .sheet else { continue }
+			if t.placedFor != t.frame.size {
+				t.placedFor = t.frame.size
+				t.placements = 0
+			} else if t.placedAt == t.frame.origin || t.placements >= maxPlacements {
+				continue  // where placement put it, or tried enough
+			}
+			let others = tracked.filter { $0.key != id && $0.value.role != .sheet }.map(\.value.frame)
+			if usable.contains(t.frame) && !others.contains(where: { $0.intersects(t.frame) }) {
+				t.placedAt = t.frame.origin
+				tracked[id] = t
+				continue
+			}
+			t.placements += 1
+			t.placedAt = t.frame.origin
+			tracked[id] = t
+			guard let spot = freeSpot(t.frame.size, in: usable, avoiding: others) else {
+				log("window \(id): no free place in the guest display; its covered parts update from snapshots")
+				continue
+			}
+			var p = spot
+			let r = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
+			if r != .success {
+				log("window \(id): moving it in the guest failed: AXError \(r.rawValue)")
+				continue
+			}
+			tracked[id]!.frame.origin = spot
+			tracked[id]!.placedAt = spot
+			log("window \(id): placed at \(Int(spot.x)),\(Int(spot.y)) in the guest")
+		}
+	}
+
+	/// The first position, scanning rows top to bottom in 8-point steps, where `size` fits in `area` overlapping
+	/// none of `others`.
+	private func freeSpot(_ size: CGSize, in area: CGRect, avoiding others: [CGRect]) -> CGPoint? {
+		guard size.width <= area.width, size.height <= area.height else { return nil }
+		for y in stride(from: area.minY, through: area.maxY - size.height, by: 8) {
+			for x in stride(from: area.minX, through: area.maxX - size.width, by: 8) {
+				let r = CGRect(origin: CGPoint(x: x, y: y), size: size)
+				if !others.contains(where: { $0.intersects(r) }) { return r.origin }
+			}
+		}
+		return nil
+	}
+
+	/// Frames and covered parts from the window stack (front to back), then window states and the capture layout.
+	private func geometry() {
+		guard let capture else { return }
+		let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+			as? [[String: Any]]) ?? []
+		var above: [(id: CGWindowID, frame: CGRect)] = []
+		var layout: [CGWindowID: WindowLayout] = [:]
+		for e in list {
+			guard let n = e[kCGWindowNumber as String] as? Int, let bd = e[kCGWindowBounds as String],
+				let b = CGRect(dictionaryRepresentation: bd as! CFDictionary)
+			else { continue }
+			let id = CGWindowID(n)
+			if var t = tracked[id] {
+				if t.frame.size != b.size { t.snapshotAt = 0 }  // new corner shape
+				t.frame = b
+				if t.role != .sheet {
+					// A sheet is drawn as part of its parent: it doesn't cover it.
+					let sheets = Set(tracked.filter { $0.value.parent == id && $0.value.role == .sheet }.keys)
+					var vis = clip(b, display).map { [$0] } ?? []
+					for o in above where !sheets.contains(o.id) { vis = subtract(vis, o.frame) }
+					let shown = vis.reduce(0) { $0 + $1.width * $1.height }
+					t.covered = shown < b.width * b.height - 0.5
+					layout[id] = WindowLayout(frame: b, visible: vis.map { $0.offsetBy(dx: -b.minX, dy: -b.minY) })
 				}
-				$0.pid = w.owningApplication?.processID ?? 0
+				tracked[id] = t
+			}
+			// Overlay windows spanning the whole display (the Dock's, Notification Center's, layers 20 and 21 in the
+			// macOS 26 VM) are transparent where nothing is shown: not counted as covering. Windows are placed off
+			// the Dock; a notification banner can show through for as long as it is up.
+			let layer = e[kCGWindowLayer as String] as? Int ?? 0
+			let alpha = e[kCGWindowAlpha as String] as? Double ?? 1
+			if alpha == 0 || (layer != 0 && b.contains(display)) { continue }
+			above.append((id, b))
+		}
+		sendStates()
+		capture.setLayout(layout)
+	}
+
+	private func sendStates() {
+		for (id, t) in tracked {
+			let state = Lsm_V0_WindowState.with {
+				$0.id = id
+				$0.role = t.role
+				$0.parent = tracked[t.parent] == nil ? 0 : t.parent
+				$0.title = t.title
+				$0.frame = .with {
+					$0.x = Int32(t.frame.minX)
+					$0.y = Int32(t.frame.minY)
+					$0.width = UInt32(t.frame.width)
+					$0.height = UInt32(t.frame.height)
+				}
+				$0.pid = t.pid
 				$0.bundleID = bundleID
-				let o = w.frame.origin
-				$0.titleButtons = ax.titleButtons.map { b in
+				let o = t.frame.origin
+				$0.titleButtons = t.buttons.map { b in
 					.with {
 						$0.kind = b.kind
 						$0.rect = relative(b.frame, to: o)
 						$0.enabled = b.enabled
 					}
 				}
-				// Windows overlap in the guest, so another window's indicator can lie inside this frame: this window's is the
-				// one over all of its own buttons.
-				let centres = ax.titleButtons.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
-				if !centres.isEmpty, let i = indicators.first(where: { r in centres.allSatisfy { r.contains($0) } }) {
-					$0.indicator = relative(i, to: o)
-				}
 			}
-			info[w.windowID] = (ax, w.frame, w.owningApplication?.processID ?? 0)
-			let old = states[w.windowID]
-			if old == state { continue }
-			states[w.windowID] = state
+			if states[id] == state { continue }
+			states[id] = state
 			send(.control(.with { $0.windowState = state }))
-			// A sheet is drawn in its parent's capture, attached as macOS shows it; capturing the sheet alone gives a
-			// shrunken copy of parent + sheet (macOS 26.7.3, TextEdit's Save sheet). So sheets get state, no stream.
-			if state.role == .sheet {
-				if old == nil { log("window \(w.windowID): sheet \"\(state.title)\" of \(parent), drawn in its parent") }
-				continue
-			}
-			if let s = streams[w.windowID] {
-				if old?.frame.width != state.frame.width || old?.frame.height != state.frame.height { s.resize(w.frame) }
-			} else {
-				log("window \(w.windowID): \(state.role) \"\(state.title)\" \(Int(w.frame.width))x\(Int(w.frame.height))\(parent == 0 ? "" : " parent \(parent)")")
-				let s = WindowStream(window: w, session: self)
-				streams[w.windowID] = s
-				s.start(w)
+		}
+	}
+
+	/// One snapshot of the window that most needs one: a new or resized window first, then covered windows, least
+	/// recently snapshotted first. One at a time.
+	private func snapshot() {
+		guard !snapshotting, let capture else { return }
+		let due = tracked.filter { $0.value.role != .sheet && ($0.value.snapshotAt == 0 || $0.value.covered) }
+		guard let (id, t) = due.min(by: { $0.value.snapshotAt < $1.value.snapshotAt }) else { return }
+		snapshotting = true
+		tracked[id]!.snapshotAt = ProcessInfo.processInfo.systemUptime
+		let filter = SCContentFilter(desktopIndependentWindow: t.sc)
+		let scale = CGFloat(filter.pointPixelScale)
+		let c = SCStreamConfiguration()
+		c.width = Int((t.frame.width * scale).rounded())
+		c.height = Int((t.frame.height * scale).rounded())
+		c.showsCursor = false
+		c.ignoreShadowsSingleWindow = true
+		SCScreenshotManager.captureImage(contentFilter: filter, configuration: c) { image, error in
+			let data = image.flatMap(bgra)
+			DispatchQueue.main.async {
+				self.snapshotting = false
+				guard let image, let data else {
+					log("window \(id): snapshot failed: \(error?.localizedDescription ?? "unreadable image")")
+					return
+				}
+				capture.applySnapshot(id, data: data, width: image.width, height: image.height)
 			}
 		}
 	}
+
+	// Input (main queue).
+
+	private func window(_ id: CGWindowID) -> Tracked? {
+		guard let t = tracked[id] else {
+			log("input for window \(id), which isn't streamed (closed meanwhile?): ignored")
+			return nil
+		}
+		return t
+	}
+
+	private func raise(_ id: CGWindowID, _ t: Tracked, force: Bool) {
+		injector.raise(id, element: t.ax, pid: t.pid, force: force)
+		geometry()  // what is covered changed
+	}
+
+	fileprivate func pointer(_ p: Lsm_V0_PointerInput) {
+		guard let t = window(p.window) else { return }
+		// Section 2 of the window-model decision: raise before a click, so it hits this window in the guest.
+		if p.kind == .press { raise(p.window, t, force: false) }
+		injector.pointer(p, origin: t.frame.origin)
+	}
+
+	fileprivate func key(_ k: Lsm_V0_KeyInput) {
+		guard window(k.window) != nil else { return }
+		injector.key(k)
+	}
+
+	fileprivate func focus(_ f: Lsm_V0_Focus) {
+		guard let t = window(f.window) else { return }
+		raise(f.window, t, force: true)
+	}
+
+	/// Close: AXPress on the real button. Zoom: AXZoomWindow (macOS 26's green button means full screen, which would
+	/// make a new Space in the guest; zoom fills the guest display instead).
+	fileprivate func pressTitleButton(_ b: Lsm_V0_PressTitleButton) {
+		guard let t = window(b.window) else { return }
+		guard let button = t.buttons.first(where: { $0.kind == b.kind }) else {
+			log("window \(b.window) has no \(b.kind) button")
+			return
+		}
+		let action = b.kind == .zoom ? "AXZoomWindow" : kAXPressAction
+		let r = AXUIElementPerformAction(button.element, action as CFString)
+		if r != .success { log("window \(b.window): \(action) on \(b.kind) failed: AXError \(r.rawValue)") }
+	}
+}
+
+/// A snapshot as premultiplied BGRA, the capture's layout, drawn in the image's own colour space so its pixels match
+/// the display stream's.
+private func bgra(_ image: CGImage) -> [UInt8]? {
+	let w = image.width, h = image.height
+	var data = [UInt8](repeating: 0, count: w * h * 4)
+	let ok = data.withUnsafeMutableBytes { buf -> Bool in
+		guard let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+			let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+				space: space,
+				bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+		else { return false }
+		ctx.setBlendMode(.copy)
+		ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+		return true
+	}
+	return ok ? data : nil
 }
 
 private func relative(_ r: CGRect, to o: CGPoint) -> Lsm_V0_Rect {
@@ -243,10 +442,8 @@ extension Session {
 	func control(_ c: Lsm_V0_Control) {
 		switch c.msg {
 		case .pointer(let p): pointer(p)
-		case .key(let k): injectorKey(k)
-		case .focus(let f):
-			guard let i = windowInfo(f.window) else { return }
-			raise(f.window, i, force: true)
+		case .key(let k): key(k)
+		case .focus(let f): focus(f)
 		case .pressTitleButton(let b): pressTitleButton(b)
 		case .windowState, .windowClosed:
 			send(.goodbye(Goodbye(code: .protocolError, reason: "window state from the bridge")))

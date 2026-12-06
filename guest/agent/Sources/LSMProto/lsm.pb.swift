@@ -252,26 +252,16 @@ public nonisolated struct Lsm_V0_WindowState: Sendable {
   /// owning app, e.g. com.apple.TextEdit
   public var bundleID: String = String()
 
-  /// The window's close / minimize / zoom buttons, in points relative to the window's top-left. The bridge draws
-  /// them itself over `indicator` (docs/decisions/0003-window-model.md, "Decorations").
+  /// The window's close / minimize / zoom buttons, in points relative to the window's top-left. They are in the
+  /// pixels; the bridge uses their places to handle minimize and zoom on Linux (docs/decisions/0003-window-model.md,
+  /// "Decorations").
   public var titleButtons: [Lsm_V0_TitleButton] = []
-
-  /// Where macOS draws its screen-sharing indicator over the title bar, relative to the window; empty if none.
-  public var indicator: Lsm_V0_Rect {
-    get {_indicator ?? Lsm_V0_Rect()}
-    set {_indicator = newValue}
-  }
-  /// Returns true if `indicator` has been explicitly set.
-  public var hasIndicator: Bool {self._indicator != nil}
-  /// Clears the value of `indicator`. Subsequent reads from it will return its default value.
-  public mutating func clearIndicator() {self._indicator = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _frame: Lsm_V0_Rect? = nil
-  fileprivate var _indicator: Lsm_V0_Rect? = nil
 }
 
 /// Agent → bridge: the window is gone; no PIXELS for it follow.
@@ -468,8 +458,8 @@ public nonisolated struct Lsm_V0_Focus: Sendable {
   public init() {}
 }
 
-/// Bridge → agent: the user clicked one of the bridge-drawn title-bar buttons (close, zoom). Minimize is handled on
-/// Linux (minimizing in the guest would hide the window in a Dock nobody sees).
+/// Bridge → agent: press a title-bar button for the user (close, zoom). Minimize is handled on Linux (minimizing in
+/// the guest would hide the window in a Dock nobody sees).
 public nonisolated struct Lsm_V0_PressTitleButton: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -678,7 +668,7 @@ nonisolated extension Lsm_V0_Rect: SwiftProtobuf.Message, SwiftProtobuf._Message
 
 nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WindowState"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}role\0\u{1}parent\0\u{1}title\0\u{1}frame\0\u{1}pid\0\u{3}bundle_id\0\u{3}title_buttons\0\u{1}indicator\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}role\0\u{1}parent\0\u{1}title\0\u{1}frame\0\u{1}pid\0\u{3}bundle_id\0\u{3}title_buttons\0\u{c}\u{9}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -694,7 +684,6 @@ nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._
       case 6: try { try decoder.decodeSingularInt32Field(value: &self.pid) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.bundleID) }()
       case 8: try { try decoder.decodeRepeatedMessageField(value: &self.titleButtons) }()
-      case 9: try { try decoder.decodeSingularMessageField(value: &self._indicator) }()
       default: break
       }
     }
@@ -729,9 +718,6 @@ nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.titleButtons.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.titleButtons, fieldNumber: 8)
     }
-    try { if let v = self._indicator {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
-    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -744,7 +730,6 @@ nonisolated extension Lsm_V0_WindowState: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.pid != rhs.pid {return false}
     if lhs.bundleID != rhs.bundleID {return false}
     if lhs.titleButtons != rhs.titleButtons {return false}
-    if lhs._indicator != rhs._indicator {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
