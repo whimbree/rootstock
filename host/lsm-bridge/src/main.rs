@@ -23,6 +23,10 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::{
+    Anchor, ConstraintAdjustment, Gravity,
+};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
@@ -31,7 +35,8 @@ use smithay_client_toolkit::seat::pointer::{
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface};
+use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
+use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell, XdgSurface};
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations, WindowHandler};
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
@@ -105,8 +110,40 @@ fn connect(a: &Args) -> Result<vsock::VsockStream> {
 }
 
 /// One macOS window: its pixels (BGRA, = Wayland ARGB8888 in memory) and its Wayland toplevel.
+/// The Linux side of a guest window: a toplevel, or a popup for a menu.
+enum Shell {
+    Toplevel(Window),
+    Popup(Popup),
+}
+
+impl Shell {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Shell::Toplevel(w) => w.wl_surface(),
+            Shell::Popup(p) => p.wl_surface(),
+        }
+    }
+
+    fn xdg_surface(&self) -> &xdg_surface::XdgSurface {
+        match self {
+            Shell::Toplevel(w) => w.xdg_surface(),
+            Shell::Popup(p) => p.xdg_surface(),
+        }
+    }
+
+    fn toplevel(&self) -> Option<&Window> {
+        match self {
+            Shell::Toplevel(w) => Some(w),
+            Shell::Popup(_) => None,
+        }
+    }
+}
+
 struct GuestWindow {
-    window: Window,
+    shell: Shell,
+    /// The parent's id (0 = none), and the frame in guest points, from the last WindowState.
+    parent: u32,
+    frame: pb::Rect,
     width: u32,
     height: u32,
     scale: i32,
@@ -124,6 +161,8 @@ struct GuestWindow {
     /// at this size (old pixels inside it) until pixels of a new size arrive, because a committed buffer must match
     /// the configured size (xdg_toplevel.configure; KWin misplaces a maximized window otherwise).
     target: Option<(u32, u32)>,
+    /// When the last Resize was sent, to log how long the guest took to show that size.
+    resize_sent: Option<std::time::Instant>,
 }
 
 /// An invisible border around each window's pixels, in logical pixels: the window's edges for resizing, as other
@@ -132,6 +171,11 @@ struct GuestWindow {
 const BORDER: i32 = 8;
 
 impl GuestWindow {
+    /// The resize border's width: toplevels have one, menus don't.
+    fn border(&self) -> i32 {
+        if self.shell.toplevel().is_some() { BORDER } else { 0 }
+    }
+
     /// Size in points (logical pixels).
     fn points(&self) -> (u32, u32) {
         (self.width / self.scale as u32, self.height / self.scale as u32)
@@ -139,8 +183,11 @@ impl GuestWindow {
 
     /// The resize edge under a surface position (logical, border included), if it is in the border.
     fn edge_at(&self, x: f64, y: f64) -> Option<ResizeEdge> {
+        if self.border() == 0 {
+            return None;
+        }
         let (w, h) = self.points();
-        let b = f64::from(BORDER);
+        let b = f64::from(self.border());
         let (left, right) = (x < b, x >= b + f64::from(w));
         let (top, bottom) = (y < b, y >= b + f64::from(h));
         Some(match (top, bottom, left, right) {
@@ -257,19 +304,18 @@ struct State {
     /// stuck in the guest.
     keys_down: HashMap<u32, u16>,
     caps_lock: bool,
-    /// Sheets seen (logged once; they have no Linux window).
-    sheets: std::collections::HashSet<u32>,
+    /// Sheets and menus without a Linux window (logged once).
+    unshown: std::collections::HashSet<u32>,
+    /// The keyboard left the bridge's windows during this batch of events; if it didn't come back by the end of the
+    /// batch, open menus in the guest are closed (see `after_dispatch`).
+    keyboard_left: bool,
 }
 
 impl State {
     fn handle(&mut self, qh: &QueueHandle<Self>, m: Message) -> Result<()> {
         match m {
             Message::Control(pb::Control { msg: Some(control::Msg::WindowState(w)) }) => self.window_state(qh, w),
-            Message::Control(pb::Control { msg: Some(control::Msg::WindowClosed(c)) }) => {
-                self.windows.remove(&c.id);
-                self.sheets.remove(&c.id);
-                eprintln!("window {} closed", c.id);
-            }
+            Message::Control(pb::Control { msg: Some(control::Msg::WindowClosed(c)) }) => self.close(c.id),
             // spec.md, "Control messages": cases this side doesn't know are skipped.
             Message::Control(pb::Control { msg: None }) => {}
             Message::Control(pb::Control {
@@ -293,15 +339,22 @@ impl State {
     fn window_state(&mut self, qh: &QueueHandle<Self>, w: pb::WindowState) {
         // A sheet is part of its parent's pixels (the agent doesn't stream it), so it gets no Linux window.
         if w.role == pb::Role::Sheet as i32 {
-            if self.sheets.insert(w.id) {
+            if self.unshown.insert(w.id) {
                 eprintln!("window {}: sheet of window {}, shown inside it", w.id, w.parent);
             }
             return;
         }
         let title = if w.title.is_empty() { w.bundle_id.clone() } else { w.title.clone() };
         if let Some(gw) = self.windows.get_mut(&w.id) {
-            gw.window.set_title(title);
+            if let Some(t) = gw.shell.toplevel() {
+                t.set_title(title);
+            }
             gw.buttons = w.title_buttons;
+            gw.frame = w.frame.unwrap_or_default();
+            return;
+        }
+        if w.role == pb::Role::Menu as i32 {
+            self.create_menu(qh, w);
             return;
         }
         eprintln!("window {} ({}): \"{}\"", w.id, w.bundle_id, w.title);
@@ -313,14 +366,16 @@ impl State {
         window.set_app_id(format!("lsm.{}", w.bundle_id));
         // Dialogs, sheets and utility panels stay above their parent (docs/decisions/0003-window-model.md, section 1);
         // placing a sheet against its parent's top edge comes with step 4 of LSM v0.
-        if let Some(parent) = self.windows.get(&w.parent) {
-            window.set_parent(Some(&parent.window));
+        if let Some(parent) = self.windows.get(&w.parent).and_then(|p| p.shell.toplevel()) {
+            window.set_parent(Some(parent));
         }
         window.commit();
         self.windows.insert(
             w.id,
             GuestWindow {
-                window,
+                shell: Shell::Toplevel(window),
+                parent: w.parent,
+                frame: w.frame.unwrap_or_default(),
                 width: 0,
                 height: 0,
                 scale: 1,
@@ -332,8 +387,107 @@ impl State {
                 resized: true,
                 requested: None,
                 target: None,
+                resize_sent: None,
             },
         );
+    }
+
+    /// A macOS menu (a context menu, an open pop-up button's list) as an `xdg_popup` at its place relative to its
+    /// parent (docs/decisions/0003-window-model.md, roles). Without a grab: the guest's menu tracks the pointer and
+    /// keys by itself, and a grab needs the serial of the input that opened it, which may have been the agent's.
+    /// The menu closes in the guest when the compositor dismisses the popup or the keyboard leaves for another app.
+    fn create_menu(&mut self, qh: &QueueHandle<Self>, w: pb::WindowState) {
+        let frame = w.frame.unwrap_or_default();
+        let Some(parent) = self.windows.get(&w.parent) else {
+            if self.unshown.insert(w.id) {
+                eprintln!("window {}: menu of window {}, which has no Linux window: not shown", w.id, w.parent);
+            }
+            return;
+        };
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        // xdg_positioner.set_anchor_rect: the anchor must lie inside the parent's window geometry, so it is clamped
+        // there and set_offset adds the rest: a context menu can open past its window's edge.
+        let (dx, dy) = (frame.x - parent.frame.x, frame.y - parent.frame.y);
+        let (pw, ph) = parent.points();
+        let (ax, ay) = (dx.clamp(0, pw.max(1) as i32 - 1), dy.clamp(0, ph.max(1) as i32 - 1));
+        let positioner = match XdgPositioner::new(&self.xdg) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("window {}: no xdg_positioner for its menu: {e}", w.id);
+                return;
+            }
+        };
+        positioner.set_size(frame.width as i32, frame.height as i32);
+        positioner.set_anchor_rect(ax, ay, 1, 1);
+        positioner.set_anchor(Anchor::TopLeft);
+        positioner.set_gravity(Gravity::BottomRight);
+        positioner.set_offset(dx - ax, dy - ay);
+        positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        let popup = match Popup::new(parent.shell.xdg_surface(), &positioner, qh, &self.compositor, &self.xdg) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("window {}: menu popup failed: {e}", w.id);
+                return;
+            }
+        };
+        eprintln!("window {}: menu {}x{} at {dx},{dy} in window {}", w.id, frame.width, frame.height, w.parent);
+        self.windows.insert(
+            w.id,
+            GuestWindow {
+                shell: Shell::Popup(popup),
+                parent: w.parent,
+                frame,
+                width: 0,
+                height: 0,
+                scale: 1,
+                image: vec![],
+                damage: vec![],
+                configured: false,
+                buttons: vec![],
+                maximized: false,
+                resized: true,
+                requested: None,
+                target: None,
+                resize_sent: None,
+            },
+        );
+    }
+
+    /// Removes a window; its menus first (xdg_popup: a popup must be destroyed before its parent).
+    fn close(&mut self, id: u32) {
+        let menus: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|(_, g)| g.parent == id && matches!(g.shell, Shell::Popup(_)))
+            .map(|(k, _)| *k)
+            .collect();
+        for m in menus {
+            self.close(m);
+        }
+        self.unshown.remove(&id);
+        if self.windows.remove(&id).is_some() {
+            eprintln!("window {id} closed");
+        }
+    }
+
+    /// Closes the guest's open menus with Escape, which macOS menus take wherever the keyboard focus is.
+    fn close_menus(&mut self, why: &str) {
+        let Some((&menu, gw)) = self.windows.iter().find(|(_, g)| matches!(g.shell, Shell::Popup(_))) else { return };
+        let window = gw.parent;
+        let escape = u32::from(mac_key(1).expect("Escape (Linux key 1) is in proto/keymap.tsv"));
+        eprintln!("window {menu}: {why}; closing the menu in the guest");
+        for down in [true, false] {
+            self.send(control::Msg::Key(pb::KeyInput { window, key_code: escape, down, repeat: false, modifiers: 0 }));
+        }
+    }
+
+    /// After each batch of Wayland events.
+    fn after_dispatch(&mut self) {
+        if std::mem::take(&mut self.keyboard_left) && self.keyboard_window.is_none() {
+            self.close_menus("keyboard went to another app");
+        }
     }
 
     fn pixels(&mut self, p: Pixels) -> Result<()> {
@@ -350,6 +504,15 @@ impl State {
             gw.damage.clear();
             gw.resized = true;
             gw.target = None;
+            // Logged once the pixels have the size last asked for: the time from the first request of a burst (an
+            // interactive resize sends many) until the window shows the final size.
+            if let (Some(t), Some((rw, rh))) = (gw.resize_sent, gw.requested) {
+                let scale = p.scale_x100 as u32;
+                if (p.width, p.height) == (rw * scale / 100, rh * scale / 100) {
+                    gw.resize_sent = None;
+                    eprintln!("window {}: {rw}x{rh} shown {} ms after the first resize request", p.window_id, t.elapsed().as_millis());
+                }
+            }
         }
         let stride = p.width as usize * 4;
         for r in &p.rects {
@@ -372,7 +535,8 @@ impl State {
         }
         let (w, h) = (gw.width as i32, gw.height as i32);
         let (pw, ph) = gw.target.unwrap_or(gw.points());
-        let b = BORDER * gw.scale;
+        let border = gw.border();
+        let b = border * gw.scale;
         let (bw, bh) = (pw as i32 * gw.scale + 2 * b, ph as i32 * gw.scale + 2 * b);
         let (buffer, canvas) = self
             .pool
@@ -381,16 +545,29 @@ impl State {
         // The border is transparent; pool memory is reused, so it is cleared every time. SlotPool rounds slots up
         // (to 64 bytes here), so the canvas can be longer than the buffer.
         canvas[..(bw * bh * 4) as usize].fill(0);
-        // The image, clipped to the buffer while it has an older size than the configured one.
-        let row = w.min(bw - 2 * b) as usize * 4;
-        for y in 0..h.min(bh - 2 * b) as usize {
-            let dst = ((y + b as usize) * bw as usize + b as usize) * 4;
-            let src = y * w as usize * 4;
+        // The image, clipped to the buffer while it has an older size than the configured one. While the buffer is
+        // larger, the old image's edge is stretched into the new space (columns and rows `EDGE` points in from the
+        // right and bottom, clear of the rounded corners), so a growing window shows no transparent strips.
+        const EDGE: i32 = 24;
+        let (cw, ch) = (bw - 2 * b, bh - 2 * b);
+        let row = w.min(cw) as usize * 4;
+        let (ex, ey) = ((w - 1 - EDGE * gw.scale).max(0), (h - 1 - EDGE * gw.scale).max(0));
+        for y in 0..ch {
+            let sy = if y < h { y } else { ey } as usize;
+            let dst = ((y + b) * bw + b) as usize * 4;
+            let src = sy * w as usize * 4;
             canvas[dst..dst + row].copy_from_slice(&gw.image[src..src + row]);
+            if cw > w {
+                let px = src + ex as usize * 4;
+                let fill: [u8; 4] = gw.image[px..px + 4].try_into().unwrap();
+                for chunk in canvas[dst + row..dst + cw as usize * 4].as_chunks_mut::<4>().0 {
+                    *chunk = fill;
+                }
+            }
         }
-        let surface = gw.window.wl_surface();
+        let surface = gw.shell.wl_surface();
         surface.set_buffer_scale(gw.scale);
-        gw.window.xdg_surface().set_window_geometry(BORDER, BORDER, pw as i32, ph as i32);
+        gw.shell.xdg_surface().set_window_geometry(border, border, pw as i32, ph as i32);
         if std::mem::take(&mut gw.resized) {
             surface.damage_buffer(0, 0, bw, bh);
         }
@@ -413,7 +590,7 @@ impl State {
     }
 
     fn window_of(&self, surface: &wl_surface::WlSurface) -> Option<u32> {
-        self.windows.iter().find(|(_, gw)| gw.window.wl_surface() == surface).map(|(id, _)| *id)
+        self.windows.iter().find(|(_, gw)| gw.shell.wl_surface() == surface).map(|(id, _)| *id)
     }
 
     fn modifiers(&self) -> u32 {
@@ -455,12 +632,12 @@ impl State {
     fn title_button(&mut self, window: u32, kind: i32) {
         use pb::title_button::Kind;
         let Some(gw) = self.windows.get(&window) else { return };
-        match Kind::try_from(kind) {
+        match (Kind::try_from(kind), gw.shell.toplevel()) {
             // Minimized on Linux; in the guest it would go to a Dock nobody sees.
-            Ok(Kind::Minimize) => gw.window.set_minimized(),
+            (Ok(Kind::Minimize), Some(t)) => t.set_minimized(),
             // The green button is the Linux window's maximize; the compositor's configure then resizes the guest.
-            Ok(Kind::Zoom) if gw.maximized => gw.window.unset_maximized(),
-            Ok(Kind::Zoom) => gw.window.set_maximized(),
+            (Ok(Kind::Zoom), Some(t)) if gw.maximized => t.unset_maximized(),
+            (Ok(Kind::Zoom), Some(t)) => t.set_maximized(),
             _ => self.send(control::Msg::PressTitleButton(pb::PressTitleButton { window, kind })),
         }
     }
@@ -535,7 +712,8 @@ impl PointerHandler for State {
             let Some(id) = self.window_of(&e.surface) else { continue };
             let edge = self.windows[&id].edge_at(e.position.0, e.position.1);
             // Points relative to the macOS window (the border is outside it).
-            let at = (e.position.0 - f64::from(BORDER), e.position.1 - f64::from(BORDER));
+            let border = f64::from(self.windows[&id].border());
+            let at = (e.position.0 - border, e.position.1 - border);
             match e.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     // The guest's cursor isn't captured; show the host's, a resize arrow over the border.
@@ -549,10 +727,10 @@ impl PointerHandler for State {
                     if let Some(p) = &self.pending_press {
                         if (at.0 - p.x).hypot(at.1 - p.y) >= MOVE_THRESHOLD {
                             let p = self.pending_press.take().unwrap();
-                            match (self.windows.get(&p.window), &self.seat) {
-                                (Some(gw), Some(seat)) => {
+                            match (self.windows.get(&p.window).and_then(|g| g.shell.toplevel()), &self.seat) {
+                                (Some(t), Some(seat)) => {
                                     eprintln!("window {}: title-bar drag, asking the compositor to move it", p.window);
-                                    gw.window.move_(seat, p.serial);
+                                    t.move_(seat, p.serial);
                                 }
                                 _ => eprintln!("window {}: title-bar drag, but no seat to move it with", p.window),
                             }
@@ -571,9 +749,9 @@ impl PointerHandler for State {
                     let gw = &self.windows[&id];
                     if let Some(edge) = edge {
                         if b == 0 {
-                            match &self.seat {
-                                Some(seat) => gw.window.resize(seat, serial, edge),
-                                None => eprintln!("window {id}: edge drag, but no seat to resize with"),
+                            match (&self.seat, gw.shell.toplevel()) {
+                                (Some(seat), Some(t)) => t.resize(seat, serial, edge),
+                                _ => eprintln!("window {id}: edge drag, but no seat to resize with"),
                             }
                         }
                         continue;
@@ -650,6 +828,7 @@ impl KeyboardHandler for State {
     ) {
         let Some(id) = self.window_of(surface) else { return };
         self.keyboard_window = Some(id);
+        self.keyboard_left = false;
         self.send(control::Msg::Focus(pb::Focus { window: id }));
     }
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
@@ -658,6 +837,7 @@ impl KeyboardHandler for State {
             self.key(k, false, false);
         }
         self.keyboard_window = None;
+        self.keyboard_left = true;
     }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
         self.key(e.raw_code, true, false);
@@ -709,14 +889,14 @@ impl WindowHandler for State {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
         // Press the macOS close button: the app decides (it may ask to save); its window, and so the Linux one,
         // goes when the agent reports it closed.
-        let Some(id) = self.windows.iter().find(|(_, gw)| gw.window == *window).map(|(id, _)| *id) else { return };
+        let Some(id) = self.windows.iter().find(|(_, gw)| gw.shell.toplevel() == Some(window)).map(|(id, _)| *id) else { return };
         self.title_button(id, pb::title_button::Kind::Close as i32);
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, c: WindowConfigure, _: u32) {
         // Linux decides the size (docs/decisions/0003-window-model.md, section 2): a size the compositor gives is
         // sent to the agent, which resizes the macOS window; the buffer follows once the new pixels arrive.
-        let Some(id) = self.windows.iter().find(|(_, gw)| gw.window == *window).map(|(id, _)| *id) else { return };
+        let Some(id) = self.windows.iter().find(|(_, gw)| gw.shell.toplevel() == Some(window)).map(|(id, _)| *id) else { return };
         let gw = self.windows.get_mut(&id).unwrap();
         gw.configured = true;
         gw.maximized = c.is_maximized();
@@ -732,17 +912,27 @@ impl WindowHandler for State {
             }
             _ => None,
         };
-        eprintln!(
-            "window {id}: configure {:?} maximized {} (window is {:?})",
-            c.new_size.0.zip(c.new_size.1).map(|(w, h)| (w.get(), h.get())),
-            gw.maximized,
-            gw.points()
-        );
         if let Some((width, height)) = resize {
             gw.requested = Some((width, height));
+            gw.resize_sent.get_or_insert_with(std::time::Instant::now);
             self.send(control::Msg::Resize(pb::Resize { window: id, width, height }));
         }
         self.draw(id);
+    }
+}
+
+impl PopupHandler for State {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _: PopupConfigure) {
+        let Some(id) = self.window_of(popup.wl_surface()) else { return };
+        let gw = self.windows.get_mut(&id).unwrap();
+        gw.configured = true;
+        gw.resized = true;
+        gw.damage.push((0, 0, gw.width as i32, gw.height as i32));
+        self.draw(id);
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup) {
+        self.close_menus("the compositor dismissed the menu");
     }
 }
 
@@ -829,10 +1019,12 @@ fn main() -> Result<()> {
         pressed_button: None,
         keys_down: HashMap::new(),
         caps_lock: false,
-        sheets: Default::default(),
+        unshown: Default::default(),
+        keyboard_left: false,
     };
     while state.ended.is_none() {
         event_loop.dispatch(Duration::from_millis(100), &mut state)?;
+        state.after_dispatch();
     }
     let reason = state.ended.unwrap();
     bail!("connection to the agent ended: {reason}")

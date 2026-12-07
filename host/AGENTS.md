@@ -11,3 +11,6 @@ Rust workspace: `lsm-proto` (codec for `proto/spec.md`) and `lsm-bridge` (Waylan
   bridge starts: take the seat from `new_capability` too, or `xdg_toplevel.move`/`resize` have no seat.
 - After a configure with a size, commit buffers of that size (old pixels inside) until the guest's pixels catch up:
   KWin misplaces a maximized window whose buffer has another size.
+- `xdg_positioner.set_anchor_rect` must lie inside the parent's window geometry (a protocol error otherwise): clamp the
+  anchor into it and put the rest in `set_offset`; a macOS context menu can open past its window's edge.
+- Never send Escape to the guest unless a menu popup is shown: in a text view it opens the completion list.

@@ -46,6 +46,18 @@ The parent of a `menu`/`tooltip` is the window under its top-left corner that be
 front-to-back). Wrong parents are the main failure mode the roadmap warns about; the agent logs every guess with the
 evidence used, so mistakes are visible.
 
+**Menus as popups (implemented 2026-12-07).** The agent finds the app's layer-101 windows in the window stack it reads
+every 100 ms (faster than ScreenCaptureKit's window list, which only supplies the window later, for its corner
+snapshot), needs no Accessibility match for them, and streams them like any window. A context menu opened near a
+window's edge can start outside it, so the parent is the app's front-most window under the menu's top-left corner,
+else its front-most window. The app's own menus don't count as covering its windows. The bridge shows a menu as an
+`xdg_popup` at the menu's offset from its parent; `xdg_positioner.set_anchor_rect` must lie inside the parent's
+window geometry (xdg-shell, stable), so the anchor is clamped into it and `set_offset` adds the rest. The popup has
+no grab: the guest's menu follows the pointer and keys by itself, and a grab needs the serial of the input that
+opened the menu. When KWin dismisses the popup, or the keyboard goes to another Linux app, the bridge sends Escape,
+which macOS menus take wherever the focus is. (Escape when no menu is open reaches the text view instead, where
+TextEdit opens its completion list; the bridge only sends it while a popup is shown.)
+
 ## Decorations
 
 Decided 2026-12-06 (the human, after seeing the first windows): **macOS windows keep their own decorations.** The
@@ -106,17 +118,26 @@ covered parts update from snapshots (section 7).
 
 **Linux decides sizes (changed 2026-12-06).** Letting the guest decide made KDE's maximize, tiling and edge resizing
 do nothing to the macOS window. Now a size in `xdg_toplevel.configure` goes to the agent (`Resize`), which moves the
-window to a free spot where the new size fits, if its place doesn't, and sets `AXSize`; the app may adjust it, and
-WindowState reports the real size. Until pixels of the new size arrive, the bridge commits buffers of the configured
-size with the old pixels inside: a buffer of another size makes KWin misplace a maximized window (seen: 560 points
-off, across two monitors). Moving stays Linux-only (`xdg_toplevel.move`); the guest window never moves for it.
+window's room (below) and sets `AXSize`; the app may adjust it, and WindowState reports the real size. A drag sends
+many sizes and each `AXSize` waits for the app, so the agent applies only the newest per window: measured in the
+macOS 26 VM (QEMU, reims, KWin 6.8.3), a size shows 10–50 ms after it is asked during a burst, and a maximize
+in about 120 ms. Until pixels of the new size arrive, the bridge commits buffers of the configured
+size with the old pixels inside, the edge stretched into any new space so no transparent strip shows: a buffer of
+another size makes KWin misplace a maximized window (seen: 560 points off, across two monitors). Moving stays Linux-only (`xdg_toplevel.move`); the guest window never moves for it.
 
 **Room for that:** the guest display must be larger than the host's largest monitor, with room for several windows
 that size. The VM gets one big display through reims's `resolution` property (`RESOLUTION=5120x2880` in
 `vm/qemu/tahoe.sh`, set to 1× in the guest, with the Dock hidden), not a display per window: reims has at most four
 displays, each size change is a mode change macOS takes visibly long over, and displays are engine hardware the
-LSM layer mustn't depend on. The bridge tells the agent the host's monitors (`HostOutputs`), and the agent says in
-its log when the guest has less room than the largest.
+LSM layer mustn't depend on. The bridge tells the agent the host's monitors (`HostOutputs`).
+
+**Rooms (changed 2026-12-07).** Packing windows by their current size moved a window whenever it grew into another,
+which a drag does all the time (each move is a full repaint), and could find no space at all for a maximized one.
+Now the display is cut into rooms as wide as the host's widest monitor and as tall as its tallest (two rooms of
+2560×2560 for monitors of 2560×1440 and 1440×2560 in 5120×2850 of usable guest display), and each toplevel keeps the
+top-left corner of a room of its own: a resize never moves it and can't reach another window. A dialog or utility
+window goes in free space in its parent's room, else anywhere free; when there are more toplevels than rooms, the
+rest keep macOS's place and their covered parts come from snapshots.
 
 ## 3. Menus (the big choice)
 
@@ -212,7 +233,8 @@ and agent share a secret (written into the VM at setup), checked in the handshak
 |---|---|
 | window list | ScreenCaptureKit + CG window list + Accessibility, joined by window ID |
 | roles | toplevel / dialog / sheet / utility / menu / tooltip / ignored, each with a parent |
-| guest layout | raise before input; move the app's windows apart in a guest display larger than the host's monitors; Linux decides sizes (changed 2026-12-06) |
+| guest layout | raise before input; a room per toplevel, the size of the host's largest monitor, in a big guest display; Linux decides sizes (changed 2026-12-06, rooms 2026-12-07) |
+| context menus | layer-101 windows streamed as `xdg_popup`s without a grab; Escape closes them in the guest when Linux dismisses them (2026-12-07) |
 | menus | rebuild from Accessibility, show via DBusMenu (Plasma) or a header menu button; fall back to the real dropdown |
 | focus | Linux focus drives the guest; guest-initiated focus via `xdg_activation_v1` when the user caused it |
 | keys | physical keys + host layout in the guest; Ctrl→Cmd by default, physical per app |

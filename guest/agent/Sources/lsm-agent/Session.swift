@@ -27,10 +27,10 @@ private struct Tracked {
 	var buttons: [AXTitleButton]
 	/// Global points, from the window stack.
 	var frame: CGRect
-	var sc: SCWindow
-	/// Where placement last put the window, for which size, and how many tries that size has had: a window the app
-	/// moves back onto another is placed again, up to `maxPlacements` times per size, so the agent never fights the app.
-	var placedAt: CGPoint?
+	/// Nil for a menu until SCShareableContent lists it (menus are found in the window stack first, which is faster).
+	var sc: SCWindow?
+	/// The size placement last saw, and how many moves it has made at that size: a window the app moves back is
+	/// placed again, up to three times per size, so the agent never fights the app.
 	var placedFor: CGSize?
 	var placements = 0
 	/// System uptime of the last snapshot; 0 = none yet (a new window gets one first, for its corner shape).
@@ -59,6 +59,14 @@ final class Session: @unchecked Sendable {
 	private var skipped: Set<CGWindowID> = []
 	private var snapshotting = false
 	private let injector = Injector()
+	/// A room's size: the host's largest monitor width by its largest monitor height (HostOutputs), so a window
+	/// maximized on any monitor fits its room. Nil until the bridge says.
+	private var roomSize: CGSize?
+	/// Each toplevel's room (an index into `rooms(in:)`).
+	private var roomOf: [CGWindowID: Int] = [:]
+	/// The latest Resize per window, not yet applied: a drag sends many, and each AXSize waits for the app, so only
+	/// the newest is applied.
+	private var pendingResize: [CGWindowID: Lsm_V0_Resize] = [:]
 
 	init(fd: Int32, bundleID: String, onEnd: @escaping () -> Void) {
 		self.fd = fd
@@ -146,6 +154,7 @@ final class Session: @unchecked Sendable {
 
 	private func close(_ id: CGWindowID) {
 		tracked[id] = nil
+		roomOf[id] = nil
 		injector.windowClosed(id)
 		guard states.removeValue(forKey: id) != nil else { return }
 		send(.control(.with { $0.windowClosed = .with { $0.id = id } }))
@@ -172,7 +181,9 @@ final class Session: @unchecked Sendable {
 				&& $0.frame.height >= 1
 		}
 		let present = Set(candidates.map(\.windowID))
-		for id in tracked.keys where !present.contains(id) { close(id) }
+		// Menus come and go with the window stack (geometry()); here they only get their SCWindow, for snapshots.
+		for id in tracked.keys where !present.contains(id) && tracked[id]!.role != .menu { close(id) }
+		for w in all where tracked[w.windowID]?.role == .menu { tracked[w.windowID]!.sc = w }
 
 		var axByPid: [pid_t: [AXWindowInfo]] = [:]
 		for w in candidates {
@@ -210,43 +221,82 @@ final class Session: @unchecked Sendable {
 		geometry()
 	}
 
-	/// Moves windows apart in the guest, so the display shows each one whole: where a window sits in the guest
-	/// doesn't matter on Linux. A window is moved when it overlaps another of the app's windows or sticks out of the
-	/// usable area (below the menu bar, beside the Dock), once per size; where nothing is free it stays and its
-	/// covered parts come from snapshots.
+	/// Keeps windows apart in the guest, so the display shows each one whole (where a window sits in the guest doesn't
+	/// matter on Linux): each toplevel stays at the corner of a room of its own, the size of the host's largest monitor,
+	/// so resizing it from Linux never moves it or makes it cover another; a dialog or utility window goes in free
+	/// space in its parent's room, else anywhere free. A window without a place keeps macOS's, and its covered parts
+	/// come from snapshots.
 	private func place() {
 		guard let usable = usableArea() else { return }
-		let maxPlacements = 3
+		let rs = rooms(in: usable)
+		roomOf = roomOf.filter { tracked[$0.key] != nil && $0.value < rs.count }
 		for id in tracked.keys.sorted() {
-			guard var t = tracked[id], t.role != .sheet else { continue }
+			guard var t = tracked[id], t.role != .sheet, t.role != .menu else { continue }
+			if t.role == .toplevel, roomOf[id] == nil, let i = rs.indices.first(where: { !roomOf.values.contains($0) }) {
+				roomOf[id] = i
+				log("window \(id): room \(i + 1) of \(rs.count) in the guest")
+			}
 			if t.placedFor != t.frame.size {
 				t.placedFor = t.frame.size
 				t.placements = 0
-			} else if t.placedAt == t.frame.origin || t.placements >= maxPlacements {
-				continue  // where placement put it, or tried enough
 			}
-			let others = tracked.filter { $0.key != id && $0.value.role != .sheet }.map(\.value.frame)
-			if usable.contains(t.frame) && !others.contains(where: { $0.intersects(t.frame) }) {
-				t.placedAt = t.frame.origin
+			let spot: CGPoint?
+			if let i = roomOf[id] {
+				if t.frame.origin == rs[i].origin {
+					tracked[id] = t
+					continue
+				}
+				spot = rs[i].origin
+			} else {
+				let parentRoom = roomOf[t.parent].map { rs[$0] }
+				let frames = tracked.filter { $0.key != id && takesSpace($0.value.role) }.map(\.value.frame)
+				let taken = roomOf.filter { $0.key != t.parent }.map { rs[$0.value] }
+				let area = parentRoom ?? usable
+				if area.contains(t.frame) && !(frames + taken).contains(where: { $0.intersects(t.frame) }) {
+					tracked[id] = t
+					continue
+				}
+				spot = freeSpot(t.frame.size, in: area, avoiding: frames + taken)
+					?? (parentRoom == nil ? nil
+						: freeSpot(t.frame.size, in: usable, avoiding: frames + roomOf.values.map { rs[$0] }))
+			}
+			guard t.placements < 3 else {
 				tracked[id] = t
 				continue
 			}
 			t.placements += 1
-			t.placedAt = t.frame.origin
 			tracked[id] = t
-			guard let spot = freeSpot(t.frame.size, in: usable, avoiding: others) else {
+			guard let spot else {
 				log("window \(id): no free place in the guest display; its covered parts update from snapshots")
 				continue
 			}
-			var p = spot
-			let r = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
-			if r != .success {
-				log("window \(id): moving it in the guest failed: AXError \(r.rawValue)")
-				continue
+			move(id, to: spot)
+		}
+	}
+
+	/// Sheets are drawn in their parent and menus close in a moment: neither is placed nor kept clear of.
+	private func takesSpace(_ role: Lsm_V0_Role) -> Bool { role != .sheet && role != .menu }
+
+	private func move(_ id: CGWindowID, to spot: CGPoint) {
+		guard let t = tracked[id] else { return }
+		var p = spot
+		let r = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
+		if r != .success {
+			log("window \(id): moving it in the guest failed: AXError \(r.rawValue)")
+			return
+		}
+		tracked[id]!.frame.origin = spot
+	}
+
+	/// The rooms that fit in `usable`, row by row; none if no room size is known or one doesn't fit.
+	private func rooms(in usable: CGRect) -> [CGRect] {
+		guard let s = roomSize, s.width <= usable.width, s.height <= usable.height else { return [] }
+		let cols = Int(usable.width / s.width), rows = Int(usable.height / s.height)
+		return (0..<rows).flatMap { r in
+			(0..<cols).map { c in
+				CGRect(x: usable.minX + CGFloat(c) * s.width, y: usable.minY + CGFloat(r) * s.height, width: s.width,
+					height: s.height)
 			}
-			tracked[id]!.frame.origin = spot
-			tracked[id]!.placedAt = spot
-			log("window \(id): placed at \(Int(spot.x)),\(Int(spot.y)) in the guest")
 		}
 	}
 
@@ -276,54 +326,68 @@ final class Session: @unchecked Sendable {
 		return best
 	}
 
-	/// Linux gave the window a size (section 2 of the window-model decision: Linux decides sizes). The window moves
-	/// to a free spot where the new size fits, if its place doesn't, then takes the size; the app may adjust it,
-	/// and WindowState reports what it really is.
+	/// Linux gave the window a size (section 2 of the window-model decision: Linux decides sizes). A window with a
+	/// room stays at its corner and gets the size, up to the room's; one without moves to a free spot where the
+	/// size fits, if its place doesn't. The app may adjust the size; WindowState reports what it really is.
 	fileprivate func resize(_ r: Lsm_V0_Resize) {
 		guard let t = window(r.window), let usable = usableArea() else { return }
+		let rs = rooms(in: usable)
+		let room = roomOf[r.window].map { rs[$0] }
+		let limit = room ?? usable
 		var size = CGSize(width: CGFloat(r.width), height: CGFloat(r.height))
-		if size.width > usable.width || size.height > usable.height {
-			log("window \(r.window): Linux asks for \(Int(size.width))x\(Int(size.height)) but the guest display has only "
-				+ "\(Int(usable.width))x\(Int(usable.height)) free; give the VM a larger display")
-			size = CGSize(width: min(size.width, usable.width), height: min(size.height, usable.height))
+		if size.width > limit.width || size.height > limit.height {
+			log("window \(r.window): Linux asks for \(Int(size.width))x\(Int(size.height)) but its room in the guest is "
+				+ "\(Int(limit.width))x\(Int(limit.height)); give the VM a larger display")
+			size = CGSize(width: min(size.width, limit.width), height: min(size.height, limit.height))
 		}
-		let others = tracked.filter { $0.key != r.window && $0.value.role != .sheet }.map(\.value.frame)
-		var origin = t.frame.origin
-		let target = CGRect(origin: origin, size: size)
-		if !usable.contains(target) || others.contains(where: { $0.intersects(target) }) {
-			// Where nothing is free, the window stays inside the display and its covered parts come from snapshots.
-			origin = freeSpot(size, in: usable, avoiding: others)
-				?? CGPoint(x: min(max(origin.x, usable.minX), usable.maxX - size.width),
-					y: min(max(origin.y, usable.minY), usable.maxY - size.height))
+		var origin = room?.origin ?? t.frame.origin
+		if room == nil {
+			let others = tracked.filter { $0.key != r.window && takesSpace($0.value.role) }.map(\.value.frame)
+				+ roomOf.values.map { rs[$0] }
+			let target = CGRect(origin: origin, size: size)
+			if !usable.contains(target) || others.contains(where: { $0.intersects(target) }) {
+				// Where nothing is free, the window stays inside the display; covered parts come from snapshots.
+				origin = freeSpot(size, in: usable, avoiding: others)
+					?? CGPoint(x: min(max(origin.x, usable.minX), usable.maxX - size.width),
+						y: min(max(origin.y, usable.minY), usable.maxY - size.height))
+			}
 		}
-		if origin != t.frame.origin {
-			var p = origin
-			let e = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
-			if e != .success { log("window \(r.window): moving it in the guest failed: AXError \(e.rawValue)") }
-		}
+		if origin != t.frame.origin { move(r.window, to: origin) }
 		var sz = size
 		let e = AXUIElementSetAttributeValue(t.ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &sz)!)
 		if e != .success {
 			log("window \(r.window): resizing it to \(Int(size.width))x\(Int(size.height)) failed: AXError \(e.rawValue)")
 		}
-		log("window \(r.window): resized to \(Int(size.width))x\(Int(size.height)) at \(Int(origin.x)),\(Int(origin.y)) "
-			+ "(asked \(r.width)x\(r.height))")
-		// Placement leaves a window alone where resizing put it.
-		tracked[r.window]!.placedFor = nil
 		geometry()
-		if let now = tracked[r.window] {
-			tracked[r.window]!.placedFor = now.frame.size
-			tracked[r.window]!.placedAt = now.frame.origin
+	}
+
+	/// Linux's size requests, newest per window (main queue). Requests that queued up behind a slow one collapse
+	/// into the newest.
+	fileprivate func queueResize(_ r: Lsm_V0_Resize) {
+		let first = pendingResize.isEmpty
+		pendingResize[r.window] = r
+		guard first else { return }
+		DispatchQueue.main.async {
+			let pending = self.pendingResize
+			self.pendingResize = [:]
+			pending.values.forEach { self.resize($0) }
 		}
 	}
 
-	/// The host's monitors: the guest display should have room for a window maximized on the largest.
+	/// The host's monitors: rooms in the guest are as wide as the widest and as tall as the tallest.
 	fileprivate func hostOutputs(_ o: Lsm_V0_HostOutputs) {
 		guard let usable = usableArea() else { return }
-		let small = o.outputs.filter { CGFloat($0.width) > usable.width || CGFloat($0.height) > usable.height }
-		log("host monitors: \(o.outputs.map { "\($0.width)x\($0.height)" }.joined(separator: ", ")); guest room "
-			+ "\(Int(usable.width))x\(Int(usable.height))"
-			+ (small.isEmpty ? "" : "; windows maximized on the larger monitors won't fit in the guest"))
+		let size = CGSize(width: CGFloat(o.outputs.map(\.width).max() ?? 0), height: CGFloat(o.outputs.map(\.height).max() ?? 0))
+		guard size != roomSize else { return }
+		roomSize = size
+		roomOf = [:]
+		let n = rooms(in: usable).count
+		log("host monitors: \(o.outputs.map { "\($0.width)x\($0.height)" }.joined(separator: ", ")); \(n) rooms of "
+			+ "\(Int(size.width))x\(Int(size.height)) in the guest's \(Int(usable.width))x\(Int(usable.height))"
+			+ (n == 0 ? "; none fits, so windows are packed where there is space (give the VM a larger display)" : ""))
+		tracked.keys.forEach { tracked[$0]!.placements = 0 }
+		place()
+		geometry()
 	}
 
 	/// Frames and covered parts from the window stack (front to back), then window states and the capture layout.
@@ -333,11 +397,19 @@ final class Session: @unchecked Sendable {
 			as? [[String: Any]]) ?? []
 		var above: [(id: CGWindowID, frame: CGRect)] = []
 		var layout: [CGWindowID: WindowLayout] = [:]
+		let pids = Set(tracked.values.filter { $0.role != .menu }.map(\.pid))
+		var menus: Set<CGWindowID> = []
 		for e in list {
 			guard let n = e[kCGWindowNumber as String] as? Int, let bd = e[kCGWindowBounds as String],
 				let b = CGRect(dictionaryRepresentation: bd as! CFDictionary)
 			else { continue }
 			let id = CGWindowID(n)
+			if e[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.popUpMenuWindow)),
+				let pid = e[kCGWindowOwnerPID as String] as? Int32, pids.contains(pid), b.width >= 1, b.height >= 1
+			{
+				menus.insert(id)
+				if tracked[id] == nil { trackMenu(id, frame: b, pid: pid, list: list) }
+			}
 			if var t = tracked[id] {
 				if t.frame.size != b.size { t.snapshotAt = 0 }  // new corner shape
 				t.frame = b
@@ -358,10 +430,30 @@ final class Session: @unchecked Sendable {
 			let layer = e[kCGWindowLayer as String] as? Int ?? 0
 			let alpha = e[kCGWindowAlpha as String] as? Double ?? 1
 			if alpha == 0 || (layer != 0 && b.contains(display)) { continue }
+			// The app's own menus are Linux popups over their parent, not something covering it.
+			if menus.contains(id) { continue }
 			above.append((id, b))
+		}
+		for (id, t) in tracked where t.role == .menu && !menus.contains(id) {
+			log("window \(id): menu closed")
+			close(id)
 		}
 		sendStates()
 		capture.setLayout(layout)
+	}
+
+	/// A menu of the app opened (window-model decision, roles: layer 101 is `menu`). Its parent is the front-most of
+	/// the app's windows (menus included, for submenus) under its top-left corner, else the app's front-most window:
+	/// a context menu opened near a window's edge can start outside it.
+	private func trackMenu(_ id: CGWindowID, frame: CGRect, pid: pid_t, list: [[String: Any]]) {
+		let order = list.compactMap { ($0[kCGWindowNumber as String] as? Int).map(CGWindowID.init) }
+		let candidates = order.filter { $0 != id && tracked[$0]?.pid == pid && tracked[$0]?.role != .sheet }
+		guard let parent = candidates.first(where: { tracked[$0]!.frame.contains(frame.origin) })
+			?? candidates.first(where: { tracked[$0]!.role != .menu })
+		else { return }
+		tracked[id] = Tracked(ax: AXUIElementCreateApplication(pid), role: .menu, parent: parent, pid: pid, title: "",
+			buttons: [], frame: frame, sc: nil)
+		log("window \(id): menu \(Int(frame.width))x\(Int(frame.height)) parent \(parent)")
 	}
 
 	private func sendStates() {
@@ -398,11 +490,13 @@ final class Session: @unchecked Sendable {
 	/// recently snapshotted first. One at a time.
 	private func snapshot() {
 		guard !snapshotting, let capture else { return }
-		let due = tracked.filter { $0.value.role != .sheet && ($0.value.snapshotAt == 0 || $0.value.covered) }
-		guard let (id, t) = due.min(by: { $0.value.snapshotAt < $1.value.snapshotAt }) else { return }
+		let due = tracked.filter {
+			$0.value.role != .sheet && $0.value.sc != nil && ($0.value.snapshotAt == 0 || $0.value.covered)
+		}
+		guard let (id, t) = due.min(by: { $0.value.snapshotAt < $1.value.snapshotAt }), let sc = t.sc else { return }
 		snapshotting = true
 		tracked[id]!.snapshotAt = ProcessInfo.processInfo.systemUptime
-		let filter = SCContentFilter(desktopIndependentWindow: t.sc)
+		let filter = SCContentFilter(desktopIndependentWindow: sc)
 		let scale = CGFloat(filter.pointPixelScale)
 		let c = SCStreamConfiguration()
 		c.width = Int((t.frame.width * scale).rounded())
@@ -440,7 +534,8 @@ final class Session: @unchecked Sendable {
 	fileprivate func pointer(_ p: Lsm_V0_PointerInput) {
 		guard let t = window(p.window) else { return }
 		// Section 2 of the window-model decision: raise before a click, so it hits this window in the guest.
-		if p.kind == .press { raise(p.window, t, force: false) }
+		// Not for a menu: raising its parent would close it.
+		if p.kind == .press && t.role != .menu { raise(p.window, t, force: false) }
 		injector.pointer(p, origin: t.frame.origin)
 	}
 
@@ -450,7 +545,7 @@ final class Session: @unchecked Sendable {
 	}
 
 	fileprivate func focus(_ f: Lsm_V0_Focus) {
-		guard let t = window(f.window) else { return }
+		guard let t = window(f.window), t.role != .menu else { return }
 		raise(f.window, t, force: true)
 	}
 
@@ -505,7 +600,7 @@ extension Session {
 		case .key(let k): key(k)
 		case .focus(let f): focus(f)
 		case .pressTitleButton(let b): pressTitleButton(b)
-		case .resize(let r): resize(r)
+		case .resize(let r): queueResize(r)
 		case .hostOutputs(let o): hostOutputs(o)
 		case .windowState, .windowClosed:
 			send(.goodbye(Goodbye(code: .protocolError, reason: "window state from the bridge")))
