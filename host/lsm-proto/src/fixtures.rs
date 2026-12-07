@@ -98,6 +98,13 @@ pub fn all() -> Vec<Fixture> {
             exact_encoding: true,
         },
         Fixture {
+            name: "control-resize",
+            message: Message::Control(pb::Control {
+                msg: Some(control::Msg::Resize(pb::Resize { window: 82, width: 2560, height: 1410 })),
+            }),
+            exact_encoding: true,
+        },
+        Fixture {
             name: "pixels-raw",
             message: Message::Pixels(Pixels {
                 window_id: 82,

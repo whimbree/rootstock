@@ -15,6 +15,8 @@ message Control {
     KeyInput key = 4;
     Focus focus = 5;
     PressTitleButton press_title_button = 6;
+    Resize resize = 7;
+    HostOutputs host_outputs = 8;
   }
 }
 
@@ -115,9 +117,26 @@ message Focus {
   uint32 window = 1;
 }
 
-// Bridge → agent: press a title-bar button for the user (close, zoom). Minimize is handled on Linux (minimizing in
-// the guest would hide the window in a Dock nobody sees).
+// Bridge → agent: press a title-bar button for the user (close). Minimize and zoom are handled on Linux (minimizing in
+// the guest would hide the window in a Dock nobody sees; zoom is the Linux window's maximize, which sends Resize).
 message PressTitleButton {
   uint32 window = 1;
   TitleButton.Kind kind = 2;
+}
+
+// Bridge → agent: the Linux compositor gave the window this size (after a maximize, a tile, or the user dragging an
+// edge), in points: the window's own frame, without shadows. Linux decides window sizes
+// (docs/decisions/0003-window-model.md, section 2); the agent applies what the app accepts, and WindowState reports
+// the size the window really has.
+message Resize {
+  uint32 window = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+// Bridge → agent: the host's monitors, in Wayland logical pixels (= guest points at the same scale), sent after the
+// handshake and whenever they change. The agent gives each window a room in the guest the size of the largest, so a
+// window maximized on any monitor fits without covering another.
+message HostOutputs {
+  repeated Rect outputs = 1;
 }

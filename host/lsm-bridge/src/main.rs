@@ -23,6 +23,7 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{
@@ -30,7 +31,7 @@ use smithay_client_toolkit::seat::pointer::{
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface};
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations, WindowHandler};
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
@@ -114,9 +115,47 @@ struct GuestWindow {
     configured: bool,
     /// Close / minimize / zoom, points relative to the window: the bridge handles clicks on them (minimize on Linux).
     buttons: Vec<pb::TitleButton>,
+    maximized: bool,
+    /// The buffer changed size: damage all of it, border included.
+    resized: bool,
+    /// The last size sent to the agent (points), so a repeated configure isn't sent again.
+    requested: Option<(u32, u32)>,
+    /// The size the compositor configured (points) while the guest's pixels still have another: the buffer is drawn
+    /// at this size (old pixels inside it) until pixels of a new size arrive, because a committed buffer must match
+    /// the configured size (xdg_toplevel.configure; KWin misplaces a maximized window otherwise).
+    target: Option<(u32, u32)>,
 }
 
+/// An invisible border around each window's pixels, in logical pixels: the window's edges for resizing, as other
+/// client-side-decorated windows have. `xdg_surface.set_window_geometry` excludes it, so the compositor places, tiles
+/// and maximizes the macOS window itself.
+const BORDER: i32 = 8;
+
 impl GuestWindow {
+    /// Size in points (logical pixels).
+    fn points(&self) -> (u32, u32) {
+        (self.width / self.scale as u32, self.height / self.scale as u32)
+    }
+
+    /// The resize edge under a surface position (logical, border included), if it is in the border.
+    fn edge_at(&self, x: f64, y: f64) -> Option<ResizeEdge> {
+        let (w, h) = self.points();
+        let b = f64::from(BORDER);
+        let (left, right) = (x < b, x >= b + f64::from(w));
+        let (top, bottom) = (y < b, y >= b + f64::from(h));
+        Some(match (top, bottom, left, right) {
+            (true, _, true, _) => ResizeEdge::TopLeft,
+            (true, _, _, true) => ResizeEdge::TopRight,
+            (_, true, true, _) => ResizeEdge::BottomLeft,
+            (_, true, _, true) => ResizeEdge::BottomRight,
+            (true, ..) => ResizeEdge::Top,
+            (_, true, ..) => ResizeEdge::Bottom,
+            (_, _, true, _) => ResizeEdge::Left,
+            (_, _, _, true) => ResizeEdge::Right,
+            _ => return None,
+        })
+    }
+
     /// The enabled title-bar button under (x, y), in points.
     fn button_at(&self, x: f64, y: f64) -> Option<&pb::TitleButton> {
         self.buttons.iter().filter(|b| b.enabled).find(|b| b.rect.is_some_and(|r| contains(r, x, y)))
@@ -209,6 +248,8 @@ struct State {
     /// The window with keyboard focus.
     keyboard_window: Option<u32>,
     pending_press: Option<PendingPress>,
+    /// The cursor last set, so it is set only when it changes.
+    cursor: Option<CursorIcon>,
     /// A left press on a bridge-drawn title-bar button (window, kind); acted on at release over the same button,
     /// as macOS does.
     pressed_button: Option<(u32, i32)>,
@@ -237,7 +278,9 @@ impl State {
                         control::Msg::Pointer(_)
                         | control::Msg::Key(_)
                         | control::Msg::Focus(_)
-                        | control::Msg::PressTitleButton(_),
+                        | control::Msg::PressTitleButton(_)
+                        | control::Msg::Resize(_)
+                        | control::Msg::HostOutputs(_),
                     ),
             }) => bail!("agent sent bridge-to-agent input"),
             Message::Pixels(p) => self.pixels(p)?,
@@ -285,6 +328,10 @@ impl State {
                 damage: vec![],
                 configured: false,
                 buttons: w.title_buttons,
+                maximized: false,
+                resized: true,
+                requested: None,
+                target: None,
             },
         );
     }
@@ -301,6 +348,8 @@ impl State {
             gw.height = p.height;
             gw.image = vec![0; p.width as usize * p.height as usize * 4];
             gw.damage.clear();
+            gw.resized = true;
+            gw.target = None;
         }
         let stride = p.width as usize * 4;
         for r in &p.rects {
@@ -322,16 +371,31 @@ impl State {
             return;
         }
         let (w, h) = (gw.width as i32, gw.height as i32);
+        let (pw, ph) = gw.target.unwrap_or(gw.points());
+        let b = BORDER * gw.scale;
+        let (bw, bh) = (pw as i32 * gw.scale + 2 * b, ph as i32 * gw.scale + 2 * b);
         let (buffer, canvas) = self
             .pool
-            .create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)
+            .create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
             .expect("shared-memory buffer for a window");
-        // SlotPool rounds slots up (to 64 bytes here), so the canvas can be longer than the image.
-        canvas[..gw.image.len()].copy_from_slice(&gw.image);
+        // The border is transparent; pool memory is reused, so it is cleared every time. SlotPool rounds slots up
+        // (to 64 bytes here), so the canvas can be longer than the buffer.
+        canvas[..(bw * bh * 4) as usize].fill(0);
+        // The image, clipped to the buffer while it has an older size than the configured one.
+        let row = w.min(bw - 2 * b) as usize * 4;
+        for y in 0..h.min(bh - 2 * b) as usize {
+            let dst = ((y + b as usize) * bw as usize + b as usize) * 4;
+            let src = y * w as usize * 4;
+            canvas[dst..dst + row].copy_from_slice(&gw.image[src..src + row]);
+        }
         let surface = gw.window.wl_surface();
         surface.set_buffer_scale(gw.scale);
+        gw.window.xdg_surface().set_window_geometry(BORDER, BORDER, pw as i32, ph as i32);
+        if std::mem::take(&mut gw.resized) {
+            surface.damage_buffer(0, 0, bw, bh);
+        }
         for (x, y, dw, dh) in gw.damage.drain(..) {
-            surface.damage_buffer(x, y, dw, dh);
+            surface.damage_buffer(x + b, y + b, dw, dh);
         }
         buffer.attach_to(surface).expect("attach buffer");
         surface.commit();
@@ -389,14 +453,35 @@ impl State {
     }
 
     fn title_button(&mut self, window: u32, kind: i32) {
-        if kind == pb::title_button::Kind::Minimize as i32 {
+        use pb::title_button::Kind;
+        let Some(gw) = self.windows.get(&window) else { return };
+        match Kind::try_from(kind) {
             // Minimized on Linux; in the guest it would go to a Dock nobody sees.
-            if let Some(gw) = self.windows.get(&window) {
-                gw.window.set_minimized();
-            }
-        } else {
-            self.send(control::Msg::PressTitleButton(pb::PressTitleButton { window, kind }));
+            Ok(Kind::Minimize) => gw.window.set_minimized(),
+            // The green button is the Linux window's maximize; the compositor's configure then resizes the guest.
+            Ok(Kind::Zoom) if gw.maximized => gw.window.unset_maximized(),
+            Ok(Kind::Zoom) => gw.window.set_maximized(),
+            _ => self.send(control::Msg::PressTitleButton(pb::PressTitleButton { window, kind })),
         }
+    }
+
+    /// The host's monitors, for the agent's rooms (`HostOutputs` in proto/lsm.proto).
+    fn send_outputs(&mut self) {
+        let outputs: Vec<pb::Rect> = self
+            .output
+            .outputs()
+            .filter_map(|o| self.output.info(&o))
+            .filter_map(|i| {
+                let (x, y) = i.logical_position?;
+                let (w, h) = i.logical_size?;
+                Some(pb::Rect { x, y, width: w as u32, height: h as u32 })
+            })
+            .collect();
+        if outputs.is_empty() {
+            return;
+        }
+        eprintln!("host outputs: {:?}", outputs.iter().map(|r| (r.width, r.height)).collect::<Vec<_>>());
+        self.send(control::Msg::HostOutputs(pb::HostOutputs { outputs }));
     }
 }
 
@@ -407,7 +492,11 @@ impl SeatHandler for State {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.seat.get_or_insert(seat);
     }
+
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, c: Capability) {
+        // SCTK calls new_seat only for seats announced after start-up (seat/mod.rs, new_global), so the seat that
+        // was there from the start is first seen here.
+        self.seat.get_or_insert_with(|| seat.clone());
         if c == Capability::Pointer && self.pointer.is_none() {
             let surface = self.compositor.create_surface(qh);
             match self.seat_state.get_pointer_with_theme::<_, ()>(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default()) {
@@ -444,32 +533,51 @@ impl PointerHandler for State {
         const NO_SCROLL: (f64, f64) = (0.0, 0.0);
         for e in events {
             let Some(id) = self.window_of(&e.surface) else { continue };
-            let at = e.position;
+            let edge = self.windows[&id].edge_at(e.position.0, e.position.1);
+            // Points relative to the macOS window (the border is outside it).
+            let at = (e.position.0 - f64::from(BORDER), e.position.1 - f64::from(BORDER));
             match e.kind {
-                PointerEventKind::Enter { .. } => {
-                    // The guest's cursor isn't captured; show the host's.
-                    if let Some(p) = &self.pointer {
-                        let _ = p.set_cursor(conn, CursorIcon::Default);
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    // The guest's cursor isn't captured; show the host's, a resize arrow over the border.
+                    let icon = edge.map_or(CursorIcon::Default, resize_cursor);
+                    if self.cursor != Some(icon) {
+                        if let Some(p) = &self.pointer {
+                            let _ = p.set_cursor(conn, icon);
+                        }
+                        self.cursor = Some(icon);
                     }
-                    self.pointer_input(id, Kind::Motion, at, 0, NO_SCROLL);
-                }
-                PointerEventKind::Leave { .. } => {}
-                PointerEventKind::Motion { .. } => {
                     if let Some(p) = &self.pending_press {
                         if (at.0 - p.x).hypot(at.1 - p.y) >= MOVE_THRESHOLD {
                             let p = self.pending_press.take().unwrap();
-                            if let (Some(gw), Some(seat)) = (self.windows.get(&p.window), &self.seat) {
-                                eprintln!("window {}: title-bar drag, asking the compositor to move it (serial {})", p.window, p.serial);
-                                gw.window.move_(seat, p.serial);
+                            match (self.windows.get(&p.window), &self.seat) {
+                                (Some(gw), Some(seat)) => {
+                                    eprintln!("window {}: title-bar drag, asking the compositor to move it", p.window);
+                                    gw.window.move_(seat, p.serial);
+                                }
+                                _ => eprintln!("window {}: title-bar drag, but no seat to move it with", p.window),
                             }
                         }
                         continue;
                     }
-                    self.pointer_input(id, Kind::Motion, at, 0, NO_SCROLL);
+                    if edge.is_none() {
+                        self.pointer_input(id, Kind::Motion, at, 0, NO_SCROLL);
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.cursor = None;
                 }
                 PointerEventKind::Press { button, serial, .. } => {
                     let Some(b) = mac_button(button) else { continue };
                     let gw = &self.windows[&id];
+                    if let Some(edge) = edge {
+                        if b == 0 {
+                            match &self.seat {
+                                Some(seat) => gw.window.resize(seat, serial, edge),
+                                None => eprintln!("window {id}: edge drag, but no seat to resize with"),
+                            }
+                        }
+                        continue;
+                    }
                     if b == 0 {
                         if let Some(tb) = gw.button_at(at.0, at.1) {
                             self.pressed_button = Some((id, tb.kind));
@@ -496,15 +604,30 @@ impl PointerHandler for State {
                             self.pointer_input(p.window, Kind::Press, (p.x, p.y), 0, NO_SCROLL);
                         }
                     }
-                    self.pointer_input(id, Kind::Release, at, b, NO_SCROLL);
+                    if edge.is_none() {
+                        self.pointer_input(id, Kind::Release, at, b, NO_SCROLL);
+                    }
                 }
                 PointerEventKind::Axis { horizontal, vertical, .. } => {
-                    if horizontal.absolute != 0.0 || vertical.absolute != 0.0 {
+                    if edge.is_none() && (horizontal.absolute != 0.0 || vertical.absolute != 0.0) {
                         self.pointer_input(id, Kind::Scroll, at, 0, (horizontal.absolute, vertical.absolute));
                     }
                 }
             }
         }
+    }
+}
+
+fn resize_cursor(edge: ResizeEdge) -> CursorIcon {
+    match edge {
+        ResizeEdge::Top => CursorIcon::NResize,
+        ResizeEdge::Bottom => CursorIcon::SResize,
+        ResizeEdge::Left => CursorIcon::WResize,
+        ResizeEdge::Right => CursorIcon::EResize,
+        ResizeEdge::TopLeft => CursorIcon::NwResize,
+        ResizeEdge::TopRight => CursorIcon::NeResize,
+        ResizeEdge::BottomLeft => CursorIcon::SwResize,
+        _ => CursorIcon::SeResize,
     }
 }
 
@@ -571,9 +694,15 @@ impl OutputHandler for State {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.send_outputs();
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.send_outputs();
+    }
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.send_outputs();
+    }
 }
 
 impl WindowHandler for State {
@@ -584,17 +713,36 @@ impl WindowHandler for State {
         self.title_button(id, pb::title_button::Kind::Close as i32);
     }
 
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, _: WindowConfigure, _: u32) {
-        // The guest decides the size (docs/decisions/0003-window-model.md, section 2); the compositor's suggestion
-        // is ignored until resizing is wired to the guest.
-        let id = self.windows.iter_mut().find(|(_, gw)| gw.window == *window).map(|(id, gw)| {
-            gw.configured = true;
-            gw.damage.push((0, 0, gw.width as i32, gw.height as i32));
-            *id
-        });
-        if let Some(id) = id {
-            self.draw(id);
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, c: WindowConfigure, _: u32) {
+        // Linux decides the size (docs/decisions/0003-window-model.md, section 2): a size the compositor gives is
+        // sent to the agent, which resizes the macOS window; the buffer follows once the new pixels arrive.
+        let Some(id) = self.windows.iter().find(|(_, gw)| gw.window == *window).map(|(id, _)| *id) else { return };
+        let gw = self.windows.get_mut(&id).unwrap();
+        gw.configured = true;
+        gw.maximized = c.is_maximized();
+        gw.resized = true;
+        gw.damage.push((0, 0, gw.width as i32, gw.height as i32));
+        let resize = match c.new_size {
+            (Some(w), Some(h)) if gw.width > 0 => {
+                let size = (w.get(), h.get());
+                gw.target = (size != gw.points()).then_some(size);
+                // Also when it equals the current pixels but the guest was last asked for another size (unmaximized
+                // before the maximized pixels came).
+                (size != gw.points() || gw.requested.is_some_and(|r| r != size)).then_some(size)
+            }
+            _ => None,
+        };
+        eprintln!(
+            "window {id}: configure {:?} maximized {} (window is {:?})",
+            c.new_size.0.zip(c.new_size.1).map(|(w, h)| (w.get(), h.get())),
+            gw.maximized,
+            gw.points()
+        );
+        if let Some((width, height)) = resize {
+            gw.requested = Some((width, height));
+            self.send(control::Msg::Resize(pb::Resize { window: id, width, height }));
         }
+        self.draw(id);
     }
 }
 
@@ -677,6 +825,7 @@ fn main() -> Result<()> {
         keyboard: None,
         keyboard_window: None,
         pending_press: None,
+        cursor: None,
         pressed_button: None,
         keys_down: HashMap::new(),
         caps_lock: false,

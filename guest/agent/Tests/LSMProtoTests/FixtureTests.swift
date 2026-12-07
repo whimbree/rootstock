@@ -39,6 +39,13 @@ private func fixtures() -> [(String, Message, Bool)] {
 				$0.modifiers = UInt32(Lsm_V0_Modifier.command.rawValue | Lsm_V0_Modifier.shift.rawValue)
 			}
 		}), true),
+		("control-resize", .control(.with {
+			$0.resize = .with {
+				$0.window = 82
+				$0.width = 2560
+				$0.height = 1410
+			}
+		}), true),
 		("control-pointer", .control(.with {
 			$0.pointer = .with {
 				$0.window = 82

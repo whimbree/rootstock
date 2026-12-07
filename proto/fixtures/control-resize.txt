@@ -1,0 +1,18 @@
+control-resize: 18 bytes
+
+0000  0a 00 00 00 02 00 00 00 3a 08 08 52 10 80 14 18
+0010  82 0b
+
+Control(
+    Control {
+        msg: Some(
+            Resize(
+                Resize {
+                    window: 82,
+                    width: 2560,
+                    height: 1410,
+                },
+            ),
+        ),
+    },
+)

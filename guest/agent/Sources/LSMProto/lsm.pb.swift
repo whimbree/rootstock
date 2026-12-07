@@ -187,6 +187,22 @@ public nonisolated struct Lsm_V0_Control: Sendable {
     set {msg = .pressTitleButton(newValue)}
   }
 
+  public var resize: Lsm_V0_Resize {
+    get {
+      if case .resize(let v)? = msg {return v}
+      return Lsm_V0_Resize()
+    }
+    set {msg = .resize(newValue)}
+  }
+
+  public var hostOutputs: Lsm_V0_HostOutputs {
+    get {
+      if case .hostOutputs(let v)? = msg {return v}
+      return Lsm_V0_HostOutputs()
+    }
+    set {msg = .hostOutputs(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
@@ -196,6 +212,8 @@ public nonisolated struct Lsm_V0_Control: Sendable {
     case key(Lsm_V0_KeyInput)
     case focus(Lsm_V0_Focus)
     case pressTitleButton(Lsm_V0_PressTitleButton)
+    case resize(Lsm_V0_Resize)
+    case hostOutputs(Lsm_V0_HostOutputs)
 
   }
 
@@ -458,8 +476,8 @@ public nonisolated struct Lsm_V0_Focus: Sendable {
   public init() {}
 }
 
-/// Bridge → agent: press a title-bar button for the user (close, zoom). Minimize is handled on Linux (minimizing in
-/// the guest would hide the window in a Dock nobody sees).
+/// Bridge → agent: press a title-bar button for the user (close). Minimize and zoom are handled on Linux (minimizing in
+/// the guest would hide the window in a Dock nobody sees; zoom is the Linux window's maximize, which sends Resize).
 public nonisolated struct Lsm_V0_PressTitleButton: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -468,6 +486,41 @@ public nonisolated struct Lsm_V0_PressTitleButton: Sendable {
   public var window: UInt32 = 0
 
   public var kind: Lsm_V0_TitleButton.Kind = .unspecified
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Bridge → agent: the Linux compositor gave the window this size (after a maximize, a tile, or the user dragging an
+/// edge), in points: the window's own frame, without shadows. Linux decides window sizes
+/// (docs/decisions/0003-window-model.md, section 2); the agent applies what the app accepts, and WindowState reports
+/// the size the window really has.
+public nonisolated struct Lsm_V0_Resize: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var window: UInt32 = 0
+
+  public var width: UInt32 = 0
+
+  public var height: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Bridge → agent: the host's monitors, in Wayland logical pixels (= guest points at the same scale), sent after the
+/// handshake and whenever they change. The agent gives each window a room in the guest the size of the largest, so a
+/// window maximized on any monitor fits without covering another.
+public nonisolated struct Lsm_V0_HostOutputs: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var outputs: [Lsm_V0_Rect] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -488,7 +541,7 @@ nonisolated extension Lsm_V0_Modifier: SwiftProtobuf._ProtoNameProviding {
 
 nonisolated extension Lsm_V0_Control: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Control"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_state\0\u{3}window_closed\0\u{1}pointer\0\u{1}key\0\u{1}focus\0\u{3}press_title_button\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_state\0\u{3}window_closed\0\u{1}pointer\0\u{1}key\0\u{1}focus\0\u{3}press_title_button\0\u{1}resize\0\u{3}host_outputs\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -574,6 +627,32 @@ nonisolated extension Lsm_V0_Control: SwiftProtobuf.Message, SwiftProtobuf._Mess
           self.msg = .pressTitleButton(v)
         }
       }()
+      case 7: try {
+        var v: Lsm_V0_Resize?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .resize(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .resize(v)
+        }
+      }()
+      case 8: try {
+        var v: Lsm_V0_HostOutputs?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .hostOutputs(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .hostOutputs(v)
+        }
+      }()
       default: break
       }
     }
@@ -608,6 +687,14 @@ nonisolated extension Lsm_V0_Control: SwiftProtobuf.Message, SwiftProtobuf._Mess
     case .pressTitleButton?: try {
       guard case .pressTitleButton(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    }()
+    case .resize?: try {
+      guard case .resize(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    }()
+    case .hostOutputs?: try {
+      guard case .hostOutputs(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
     }()
     case nil: break
     }
@@ -992,6 +1079,76 @@ nonisolated extension Lsm_V0_PressTitleButton: SwiftProtobuf.Message, SwiftProto
   public static func ==(lhs: Lsm_V0_PressTitleButton, rhs: Lsm_V0_PressTitleButton) -> Bool {
     if lhs.window != rhs.window {return false}
     if lhs.kind != rhs.kind {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_Resize: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".Resize"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}window\0\u{1}width\0\u{1}height\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.window) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.width) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.height) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.window != 0 {
+      try visitor.visitSingularUInt32Field(value: self.window, fieldNumber: 1)
+    }
+    if self.width != 0 {
+      try visitor.visitSingularUInt32Field(value: self.width, fieldNumber: 2)
+    }
+    if self.height != 0 {
+      try visitor.visitSingularUInt32Field(value: self.height, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_Resize, rhs: Lsm_V0_Resize) -> Bool {
+    if lhs.window != rhs.window {return false}
+    if lhs.width != rhs.width {return false}
+    if lhs.height != rhs.height {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Lsm_V0_HostOutputs: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HostOutputs"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}outputs\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.outputs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.outputs.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.outputs, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Lsm_V0_HostOutputs, rhs: Lsm_V0_HostOutputs) -> Bool {
+    if lhs.outputs != rhs.outputs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

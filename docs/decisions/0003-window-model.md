@@ -53,8 +53,10 @@ bridge creates its toplevels client-side-decorated (`ClientOnly`: it never asks 
 macOS title bar, traffic-light buttons and rounded corners, which are part of the captured pixels, are the only
 frame. Consequences: moving and resizing come from input on the macOS frame. A left press in the title bar (the band
 the buttons sit centred in) is held back: if the pointer moves 4 points first it becomes `xdg_toplevel.move`,
-otherwise it reaches the app as a click (toolbar buttons share that band). A press on the edge will start
-`xdg_toplevel.resize` (not done yet). The traffic-light buttons are handled by the bridge (below).
+otherwise it reaches the app as a click (toolbar buttons share that band). Around the macOS window the bridge's
+surface has an invisible 8-point border, outside the window geometry (`xdg_surface.set_window_geometry`), where the
+cursor turns into a resize arrow and a press starts `xdg_toplevel.resize`, as on other client-side-decorated windows.
+The traffic-light buttons are handled by the bridge (below).
 
 While a window is being captured on its own, macOS 26 puts a 66×20 window over its title bar (layer 0;
 Accessibility: an `AXDialog` titled "Window" holding one button whose AX title is `WindowSharingSessionButton`): the
@@ -73,9 +75,10 @@ buttons of windows without focus included.
 The agent still sends each window's button frames (Accessibility subroles `AXCloseButton`, `AXMinimizeButton`,
 `AXFullScreenButton`; 16×16 points at x = 8, 31, 54, y = 8 in TextEdit on macOS 26.7.3), for the bridge to handle
 clicks on them, released over the same button: close is `AXPress` on the real button (the app may ask to save; the
-Linux window goes when the macOS one does, and the Linux close request does the same); zoom is `AXZoomWindow` (macOS
-26's green button means full screen, which would open a new Space in the guest); minimize minimizes the Linux window
-only (in the guest it would go to a Dock nobody sees).
+Linux window goes when the macOS one does, and the Linux close request does the same); zoom maximizes or restores the
+Linux window, which resizes the guest window like any Linux resize (section 2; macOS 26's own green button means full
+screen, a new Space in the guest, and `AXZoomWindow` answered "action unsupported", −25205, on TextEdit); minimize
+minimizes the Linux window only (in the guest it would go to a Dock nobody sees).
 
 ## 2. Where windows live in the guest
 
@@ -99,11 +102,21 @@ the guest (B, without resizing): a window that overlaps another of the app's win
 (below the menu bar, beside the Dock) is moved, through `AXPosition`, to the first free spot. macOS allows any x but
 keeps windows below the menu bar (y ≥ 30) and about 120 points on screen at the bottom (measured). A window the app
 moves back is placed again, at most three times per size, so the agent never fights an app. Where nothing is free, the
-covered parts update from snapshots (section 7). reims's `resolution` property and its four displays can give the
-guest more room later.
+covered parts update from snapshots (section 7).
 
-Resizing: a Linux-side resize (`xdg_toplevel.configure`) becomes a guest `AXSize` set; the app may refuse or snap, so
-the guest's size wins and the bridge shows what it gets.
+**Linux decides sizes (changed 2026-12-06).** Letting the guest decide made KDE's maximize, tiling and edge resizing
+do nothing to the macOS window. Now a size in `xdg_toplevel.configure` goes to the agent (`Resize`), which moves the
+window to a free spot where the new size fits, if its place doesn't, and sets `AXSize`; the app may adjust it, and
+WindowState reports the real size. Until pixels of the new size arrive, the bridge commits buffers of the configured
+size with the old pixels inside: a buffer of another size makes KWin misplace a maximized window (seen: 560 points
+off, across two monitors). Moving stays Linux-only (`xdg_toplevel.move`); the guest window never moves for it.
+
+**Room for that:** the guest display must be larger than the host's largest monitor, with room for several windows
+that size. The VM gets one big display through reims's `resolution` property (`RESOLUTION=5120x2880` in
+`vm/qemu/tahoe.sh`, set to 1× in the guest, with the Dock hidden), not a display per window: reims has at most four
+displays, each size change is a mode change macOS takes visibly long over, and displays are engine hardware the
+LSM layer mustn't depend on. The bridge tells the agent the host's monitors (`HostOutputs`), and the agent says in
+its log when the guest has less room than the largest.
 
 ## 3. Menus (the big choice)
 
@@ -199,7 +212,7 @@ and agent share a secret (written into the VM at setup), checked in the handshak
 |---|---|
 | window list | ScreenCaptureKit + CG window list + Accessibility, joined by window ID |
 | roles | toplevel / dialog / sheet / utility / menu / tooltip / ignored, each with a parent |
-| guest layout | raise before input, and move the app's windows apart in the guest (changed 2026-12-06) |
+| guest layout | raise before input; move the app's windows apart in a guest display larger than the host's monitors; Linux decides sizes (changed 2026-12-06) |
 | menus | rebuild from Accessibility, show via DBusMenu (Plasma) or a header menu button; fall back to the real dropdown |
 | focus | Linux focus drives the guest; guest-initiated focus via `xdg_activation_v1` when the user caused it |
 | keys | physical keys + host layout in the guest; Ctrl→Cmd by default, physical per app |

@@ -215,12 +215,7 @@ final class Session: @unchecked Sendable {
 	/// usable area (below the menu bar, beside the Dock), once per size; where nothing is free it stays and its
 	/// covered parts come from snapshots.
 	private func place() {
-		guard let screen = NSScreen.screens.first(where: {
-			($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
-		}) else { return }
-		// AppKit's frames have their origin bottom-left of the main display; CG's top-left.
-		let vf = screen.visibleFrame, h = screen.frame.height
-		let usable = CGRect(x: vf.minX, y: h - vf.maxY, width: vf.width, height: vf.height)
+		guard let usable = usableArea() else { return }
 		let maxPlacements = 3
 		for id in tracked.keys.sorted() {
 			guard var t = tracked[id], t.role != .sheet else { continue }
@@ -255,17 +250,80 @@ final class Session: @unchecked Sendable {
 		}
 	}
 
-	/// The first position, scanning rows top to bottom in 8-point steps, where `size` fits in `area` overlapping
-	/// none of `others`.
+	/// The main display's area that windows may use (below the menu bar, beside the Dock), in CG coordinates.
+	private func usableArea() -> CGRect? {
+		guard let screen = NSScreen.screens.first(where: {
+			($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
+		}) else { return nil }
+		// AppKit's frames have their origin bottom-left of the main display; CG's top-left.
+		let vf = screen.visibleFrame, h = screen.frame.height
+		return CGRect(x: vf.minX, y: h - vf.maxY, width: vf.width, height: vf.height)
+	}
+
+	/// The top-most, then left-most position where `size` fits in `area` overlapping none of `others`. Only
+	/// positions against the area's edges or another window's right or bottom edge are tried: a free spot, if any
+	/// exists, can be slid up and left until it touches one of them.
 	private func freeSpot(_ size: CGSize, in area: CGRect, avoiding others: [CGRect]) -> CGPoint? {
-		guard size.width <= area.width, size.height <= area.height else { return nil }
-		for y in stride(from: area.minY, through: area.maxY - size.height, by: 8) {
-			for x in stride(from: area.minX, through: area.maxX - size.width, by: 8) {
+		let xs = [area.minX] + others.map(\.maxX), ys = [area.minY] + others.map(\.maxY)
+		var best: CGPoint?
+		for y in ys {
+			for x in xs {
 				let r = CGRect(origin: CGPoint(x: x, y: y), size: size)
-				if !others.contains(where: { $0.intersects(r) }) { return r.origin }
+				guard area.contains(r), !others.contains(where: { $0.intersects(r) }) else { continue }
+				if best.map({ (y, x) < ($0.y, $0.x) }) ?? true { best = r.origin }
 			}
 		}
-		return nil
+		return best
+	}
+
+	/// Linux gave the window a size (section 2 of the window-model decision: Linux decides sizes). The window moves
+	/// to a free spot where the new size fits, if its place doesn't, then takes the size; the app may adjust it,
+	/// and WindowState reports what it really is.
+	fileprivate func resize(_ r: Lsm_V0_Resize) {
+		guard let t = window(r.window), let usable = usableArea() else { return }
+		var size = CGSize(width: CGFloat(r.width), height: CGFloat(r.height))
+		if size.width > usable.width || size.height > usable.height {
+			log("window \(r.window): Linux asks for \(Int(size.width))x\(Int(size.height)) but the guest display has only "
+				+ "\(Int(usable.width))x\(Int(usable.height)) free; give the VM a larger display")
+			size = CGSize(width: min(size.width, usable.width), height: min(size.height, usable.height))
+		}
+		let others = tracked.filter { $0.key != r.window && $0.value.role != .sheet }.map(\.value.frame)
+		var origin = t.frame.origin
+		let target = CGRect(origin: origin, size: size)
+		if !usable.contains(target) || others.contains(where: { $0.intersects(target) }) {
+			// Where nothing is free, the window stays inside the display and its covered parts come from snapshots.
+			origin = freeSpot(size, in: usable, avoiding: others)
+				?? CGPoint(x: min(max(origin.x, usable.minX), usable.maxX - size.width),
+					y: min(max(origin.y, usable.minY), usable.maxY - size.height))
+		}
+		if origin != t.frame.origin {
+			var p = origin
+			let e = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
+			if e != .success { log("window \(r.window): moving it in the guest failed: AXError \(e.rawValue)") }
+		}
+		var sz = size
+		let e = AXUIElementSetAttributeValue(t.ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &sz)!)
+		if e != .success {
+			log("window \(r.window): resizing it to \(Int(size.width))x\(Int(size.height)) failed: AXError \(e.rawValue)")
+		}
+		log("window \(r.window): resized to \(Int(size.width))x\(Int(size.height)) at \(Int(origin.x)),\(Int(origin.y)) "
+			+ "(asked \(r.width)x\(r.height))")
+		// Placement leaves a window alone where resizing put it.
+		tracked[r.window]!.placedFor = nil
+		geometry()
+		if let now = tracked[r.window] {
+			tracked[r.window]!.placedFor = now.frame.size
+			tracked[r.window]!.placedAt = now.frame.origin
+		}
+	}
+
+	/// The host's monitors: the guest display should have room for a window maximized on the largest.
+	fileprivate func hostOutputs(_ o: Lsm_V0_HostOutputs) {
+		guard let usable = usableArea() else { return }
+		let small = o.outputs.filter { CGFloat($0.width) > usable.width || CGFloat($0.height) > usable.height }
+		log("host monitors: \(o.outputs.map { "\($0.width)x\($0.height)" }.joined(separator: ", ")); guest room "
+			+ "\(Int(usable.width))x\(Int(usable.height))"
+			+ (small.isEmpty ? "" : "; windows maximized on the larger monitors won't fit in the guest"))
 	}
 
 	/// Frames and covered parts from the window stack (front to back), then window states and the capture layout.
@@ -396,17 +454,19 @@ final class Session: @unchecked Sendable {
 		raise(f.window, t, force: true)
 	}
 
-	/// Close: AXPress on the real button. Zoom: AXZoomWindow (macOS 26's green button means full screen, which would
-	/// make a new Space in the guest; zoom fills the guest display instead).
+	/// Close: AXPress on the real button (the bridge handles minimize and zoom on Linux).
 	fileprivate func pressTitleButton(_ b: Lsm_V0_PressTitleButton) {
 		guard let t = window(b.window) else { return }
+		guard b.kind == .close else {
+			log("window \(b.window): the bridge asked to press \(b.kind), which it handles itself: ignored")
+			return
+		}
 		guard let button = t.buttons.first(where: { $0.kind == b.kind }) else {
 			log("window \(b.window) has no \(b.kind) button")
 			return
 		}
-		let action = b.kind == .zoom ? "AXZoomWindow" : kAXPressAction
-		let r = AXUIElementPerformAction(button.element, action as CFString)
-		if r != .success { log("window \(b.window): \(action) on \(b.kind) failed: AXError \(r.rawValue)") }
+		let r = AXUIElementPerformAction(button.element, kAXPressAction as CFString)
+		if r != .success { log("window \(b.window): AXPress on \(b.kind) failed: AXError \(r.rawValue)") }
 	}
 }
 
@@ -445,6 +505,8 @@ extension Session {
 		case .key(let k): key(k)
 		case .focus(let f): focus(f)
 		case .pressTitleButton(let b): pressTitleButton(b)
+		case .resize(let r): resize(r)
+		case .hostOutputs(let o): hostOutputs(o)
 		case .windowState, .windowClosed:
 			send(.goodbye(Goodbye(code: .protocolError, reason: "window state from the bridge")))
 			end("bridge sent window state")
