@@ -516,7 +516,14 @@ impl State {
         }
         let stride = p.width as usize * 4;
         for r in &p.rects {
-            let data = r.decode()?;
+            let data = r.decode().inspect_err(|e| {
+                // Kept for diagnosis: the compressed bytes that failed, next to the bridge log.
+                let path = std::env::temp_dir().join(format!("lsm-bad-rect-{}-{}x{}.lz4", p.window_id, r.w, r.h));
+                match std::fs::write(&path, &r.data) {
+                    Ok(()) => eprintln!("window {}: rectangle {},{} {}x{} failed ({e}); its bytes are in {}", p.window_id, r.x, r.y, r.w, r.h, path.display()),
+                    Err(w) => eprintln!("window {}: rectangle failed ({e}), and saving it failed: {w}", p.window_id),
+                }
+            })?;
             let row = r.w as usize * 4;
             for y in 0..r.h as usize {
                 let dst = (r.y as usize + y) * stride + r.x as usize * 4;
