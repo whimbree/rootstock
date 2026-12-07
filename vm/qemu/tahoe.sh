@@ -21,6 +21,9 @@
 #   reims  reims-vgpu's reims-graphics-pci, Metal on a host GPU through Vulkan (default); runs the QEMU that
 #          vm/reims/build.sh builds. GPU=vendor:device (hex, as lspci -nn) picks the host GPU; default 1002:731f,
 #          the Radeon RX 5700 XT. The device is headless here (REIMS_VGPU_WINDOW=0): VNC and QMP screendump show it.
+#          RESOLUTION=WxH is the mode its displays offer the guest (reims-graphics-pci's resolution property; width a
+#          multiple of 16, height even; default 1920x1080). LSM wants room for several windows maximized on the
+#          host's largest monitor (docs/decisions/0003-window-model.md, section 2), e.g. 5120x2880 for 2560x1440.
 #
 # The device set follows upstream/OSX-KVM/OpenCore-Boot.sh (its "Support for macOS Tahoe" commit), with these
 # deliberate differences:
@@ -45,6 +48,7 @@ SMP=(-smp 8,sockets=1,cores=8,threads=1)
 
 GRAPHICS=${GRAPHICS:-reims}
 GPU=${GPU:-1002:731f}
+RESOLUTION=${RESOLUTION:-1920x1080}
 REIMS=$REPO/upstream/reims-vgpu
 
 die() {
@@ -80,6 +84,7 @@ boot() {
 		qemu=$REIMS/build/qemu/qemu-system-x86_64
 		need "$qemu" "run: vm/reims/build.sh"
 		[[ $GPU =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || die "GPU must be vendor:device in lowercase hex, not $GPU"
+		[[ $RESOLUTION =~ ^[0-9]+x[0-9]+$ ]] || die "RESOLUTION must be <width>x<height>, not $RESOLUTION"
 		machine=q35,memory-backend=ram,max-ram-below-4g=1G,dump-guest-core=off
 		gfx=(
 			# QEMU's data files (VNC's keymaps among them) are only generated at install, which reims-vgpu's
@@ -87,7 +92,7 @@ boot() {
 			-L "$REIMS/vendor/qemu/pc-bios"
 			-object memory-backend-memfd,id=ram,size="$RAM",share=on,prealloc=on,prealloc-threads=8
 			-vga none
-			-device reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile="$REIMS/firmware/prebuilt/ReimsGraphics.rom",displays=4,connected=1
+			-device reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile="$REIMS/firmware/prebuilt/ReimsGraphics.rom",displays=4,connected=1,resolution=$RESOLUTION
 		)
 		# The host GPU, as reims-ctl names it (upstream/reims-vgpu/crates/reims-ctl/src/gpu.rs): Mesa's
 		# device-select layer and the Vulkan loader each list it first, and the library opens the first.
